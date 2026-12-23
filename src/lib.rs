@@ -6,6 +6,7 @@
 mod device;
 mod engine;
 mod linalg;
+mod math;
 mod netlist;
 
 pub use engine::{BuildError, Engine, Stats, Status};

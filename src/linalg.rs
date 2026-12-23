@@ -54,6 +54,51 @@ pub fn solve(a: &mut [f64], b: &mut [f64], n: usize, m: usize) -> bool {
     true
 }
 
+/// `solve` for one right side, with rows of `a` spaced `width` apart.
+#[inline(always)]
+pub fn solve_vector(a: &mut [f64], width: usize, b: &mut [f64]) -> bool {
+    let n = b.len();
+    debug_assert!(width >= n && a.len() >= n * width);
+    for c in 0..n {
+        let mut p = c;
+        for r in c + 1..n {
+            if a[r * width + c].abs() > a[p * width + c].abs() {
+                p = r;
+            }
+        }
+        // Keep the chosen order unless the diagonal is much too small.
+        if a[c * width + c].abs() < 1e-3 * a[p * width + c].abs() {
+            let (top, low) = a.split_at_mut(p * width);
+            top[c * width + c..c * width + n].swap_with_slice(&mut low[c..n]);
+            b.swap(p, c);
+        }
+        let (top, low) = a.split_at_mut((c + 1) * width);
+        let pivot = &top[c * width + c..c * width + n];
+        if !pivot[0].is_finite() || pivot[0].abs() < 1e-30 {
+            return false;
+        }
+        let inverse = 1. / pivot[0];
+        for (r, row) in low.chunks_exact_mut(width).take(n - c - 1).enumerate() {
+            let row = &mut row[c..n];
+            if row[0] == 0. {
+                continue;
+            }
+            let f = row[0] * inverse;
+            for (x, y) in row[1..].iter_mut().zip(&pivot[1..]) {
+                *x -= f * y;
+            }
+            b[c + 1 + r] -= f * b[c];
+        }
+    }
+    for r in (0..n).rev() {
+        let row = &a[r * width..r * width + n];
+        let s = b[r] - dot(&row[r + 1..], &b[r + 1..]);
+        b[r] = s / row[r];
+    }
+    true
+}
+
+#[inline(always)]
 pub fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
@@ -65,6 +110,10 @@ mod tests {
         let mut a = [0., 2., 1., 1.];
         let mut b = [4., 3.];
         assert!(super::solve(&mut a, &mut b, 2, 1));
+        assert_eq!(b, [1., 2.]);
+        let mut a = [0., 2., 9., 1., 1., 9.];
+        let mut b = [4., 3.];
+        assert!(super::solve_vector(&mut a, 3, &mut b));
         assert_eq!(b, [1., 2.]);
         assert!(!super::solve(&mut [1., 2., 2., 4.], &mut [1., 1.], 2, 1));
     }

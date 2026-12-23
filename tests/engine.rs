@@ -147,3 +147,43 @@ fn rejects_circuits_without_a_solution() {
     let ok = Netlist::parse("ok\nR1 a 0 1k").unwrap();
     assert_eq!(Engine::new(&ok, 0.).err(), Some(BuildError::SampleRate));
 }
+
+/// An ideal source may sit directly on a junction, drive it through a
+/// controlled source, or float between two junctions.
+#[test]
+fn ideal_sources_on_junctions() {
+    let run = |text: &str, x: f64| {
+        let mut e = engine(text, 48000.);
+        let mut out = [0.];
+        for _ in 0..8 {
+            assert_eq!(e.process(&[x], &mut out), Status::Converged);
+        }
+        out[0]
+    };
+    let model = ".model D D(IS=1n N=1.8)\n.probe out";
+    let direct = run(
+        &format!("t\nVin a 0 EXT x\nD1 a out D\nR1 out 0 1k\n{model}"),
+        5.,
+    );
+    // The same circuit with the source isolated from the junction by 1 µΩ.
+    let isolated = run(
+        &format!("t\nVin s 0 EXT x\nRs s a 1u\nD1 a out D\nR1 out 0 1k\n{model}"),
+        5.,
+    );
+    assert!((direct - isolated).abs() < 1e-6, "{direct} {isolated}");
+    let driven = run(
+        &format!("t\nVin s 0 EXT x\nRs s 0 1k\nE1 a 0 s 0 2\nD1 a out D\nR1 out 0 1k\n{model}"),
+        2.5,
+    );
+    assert!((direct - driven).abs() < 1e-4, "{direct} {driven}");
+    let floating = run(
+        &format!(
+            "t\nVin s 0 EXT x\nRs s a 1k\nD1 a b D\nV1 b c 1\nD2 c out D\nR1 out 0 1k\n{model}"
+        ),
+        5.,
+    );
+    let current = floating / 1000.;
+    let drop = 1.8 * 0.025865 * (current / 1e-9f64).ln_1p();
+    let want = 5. - 1. - 2. * drop - 1000. * current;
+    assert!((floating - want).abs() < 1e-3, "{floating} {want}");
+}
