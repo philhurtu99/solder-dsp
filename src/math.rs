@@ -70,6 +70,14 @@ pub fn ln(x: f64) -> f64 {
     2. * f * p + e * LN_2
 }
 
+/// Whether the CPU has AVX2 and fused multiply-add.
+pub fn fused() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    return wide::available();
+    #[cfg(not(target_arch = "x86_64"))]
+    false
+}
+
 #[cfg(target_arch = "x86_64")]
 pub mod wide {
     use super::*;

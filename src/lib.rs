@@ -11,6 +11,7 @@ mod math;
 mod netlist;
 mod oversample;
 mod processor;
+mod sparse;
 
 pub use engine::{BuildError, Engine, Stats, Status};
 pub use netlist::{BjtModel, CoreModel, Depletion, DiodeModel, Element, Kind, Netlist, ParseError};

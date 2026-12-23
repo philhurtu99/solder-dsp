@@ -106,8 +106,61 @@ pub fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
 }
 
+/// A matrix laid out to multiply a vector four rows at a time.
+#[derive(Default)]
+pub struct Blocks {
+    columns: usize,
+    /// For each group of four rows, its columns one after the other.
+    data: Vec<[f64; 4]>,
+}
+
+impl Blocks {
+    /// Copy a row-major matrix. Allocates only when the size changes.
+    pub fn set(&mut self, rows: &[f64], columns: usize) {
+        self.columns = columns;
+        let count = rows.len() / columns;
+        self.data.resize(count.div_ceil(4) * columns, [0.; 4]);
+        for (r, row) in rows.chunks_exact(columns).enumerate() {
+            let group = &mut self.data[r / 4 * columns..][..columns];
+            for (group, x) in group.iter_mut().zip(row) {
+                group[r % 4] = *x;
+            }
+        }
+    }
+
+    /// Multiply `x`. Rows past the end of `out` are dropped.
+    #[inline(always)]
+    pub fn apply(&self, x: &[f64], out: &mut [f64]) {
+        let x = &x[..self.columns];
+        for (group, out) in self.data.chunks_exact(self.columns).zip(out.chunks_mut(4)) {
+            let mut sums = [0.; 4];
+            for (column, x) in group.iter().zip(x) {
+                for (s, c) in sums.iter_mut().zip(column) {
+                    *s += c * x;
+                }
+            }
+            for (o, s) in out.iter_mut().zip(sums) {
+                *o = s;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn blocks_multiply_like_rows() {
+        let rows: Vec<f64> = (0..21).map(|k| f64::from(k * k % 13)).collect();
+        let x = [2., -1., 3.];
+        let mut blocks = super::Blocks::default();
+        blocks.set(&rows, 3);
+        let mut out = [0.; 7];
+        blocks.apply(&x, &mut out);
+        for (row, out) in rows.chunks(3).zip(out) {
+            assert_eq!(super::dot(row, &x), out);
+        }
+    }
+
     #[test]
     fn solves_with_pivoting_and_rejects_singular() {
         let mut a = [0., 2., 1., 1.];

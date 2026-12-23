@@ -26,8 +26,9 @@
 //! moves.
 use crate::core::Core;
 use crate::device::{Device, Junctions, Law, Response};
-use crate::linalg::{dot, solve, solve_vector};
+use crate::linalg::{Blocks, dot, solve};
 use crate::netlist::{Kind, Netlist};
+use crate::sparse::Sparse;
 use std::fmt;
 
 /// Shunts every junction, as SPICE does.
@@ -46,8 +47,13 @@ const STEADY: f64 = 1.25;
 const ATTEMPTS: usize = 24;
 /// Largest last Newton step, in volts. Convergence is quadratic and the
 /// accepted currents are the linearized ones, so the error left is about
-/// step² / 2Vt.
-const TOLERANCE: f64 = 1e-5;
+/// step² / 2Vt. In a two-stage amplifier this stays some 125 dB below the
+/// signal.
+const TOLERANCE: f64 = 3e-4;
+/// The same for the operating point, which would otherwise drift at first.
+const REST_TOLERANCE: f64 = 1e-7;
+/// Current error always accepted, in amperes. The usual SPICE default.
+const NO_CURRENT: f64 = 1e-12;
 const ITERATIONS: usize = 40;
 /// Series resistance given to voltage sources when ideal ones would tie
 /// junction nodes together.
@@ -117,12 +123,17 @@ struct Matrices {
     base: Vec<f64>,
     a: Vec<f64>,
     inverse: Vec<f64>,
-    /// Y, padded to `width` so stamping needs no bounds tests.
+    /// Y, with rows of `width`.
     y: Vec<f64>,
+    /// The entries of Y in use, as `sparse` stores them.
+    packed: Vec<f64>,
     /// Rows for the nodes (L) then the fixed nodes, over `[s u]`.
     linear: Vec<f64>,
     /// Rows for reactive parts then probes, over `[s u injections]`.
     output: Vec<f64>,
+    /// The last two, laid out for speed.
+    linear_blocks: Blocks,
+    output_blocks: Blocks,
     /// Workspace for inverting the junction block.
     block: Vec<f64>,
 }
@@ -136,6 +147,9 @@ struct Placed {
     at: usize,
     /// Indices into `volts` for the two ends of each port.
     ends: [[usize; 2]; 2],
+    /// Where each conductance goes in the jacobian: rows are the ends of a
+    /// port, columns the ends of the other.
+    slots: [[u16; 4]; 4],
 }
 
 /// Linearization of a device at `trial`.
@@ -189,7 +203,12 @@ pub struct Engine {
     share: f64,
     #[cfg(target_arch = "x86_64")]
     wide: bool,
+    tolerance: f64,
+    /// The CPU has fused multiply-add too.
+    fused: bool,
     held: Vec<f64>,
+    /// Reactive voltages then probes at the last solution.
+    outputs: Vec<f64>,
     // Per-sample workspace.
     /// `[s u injections]`, the columns of `output`.
     x: Vec<f64>,
@@ -208,6 +227,9 @@ pub struct Engine {
     reached: Vec<f64>,
     points: Vec<Point>,
     jacobian: Vec<f64>,
+    /// Space for inverting the junction block.
+    scratch: Vec<f64>,
+    sparse: Sparse,
     stats: Stats,
 }
 
@@ -354,7 +376,10 @@ impl Engine {
             share: 1.,
             #[cfg(target_arch = "x86_64")]
             wide: crate::math::wide::available(),
+            tolerance: TOLERANCE,
+            fused: crate::math::fused(),
             held: vec![0.; probes.len()],
+            outputs: vec![0.; ns + probes.len()],
             x: vec![],
             aim: vec![],
             target: vec![],
@@ -366,6 +391,8 @@ impl Engine {
             reached: vec![0.; np],
             points: vec![Point::default(); devices.len() + cores.len()],
             jacobian: vec![],
+            scratch: vec![],
+            sparse: Sparse::default(),
             params: vec![0.5; net.params.len()],
             nodes: vec![],
             fixed: vec![],
@@ -419,6 +446,7 @@ impl Engine {
                     law: device.law(),
                     at,
                     ends: [ends(at), second],
+                    slots: [[0; 4]; 4],
                 }
             })
             .chain((first_core..np).map(|at| Placed {
@@ -426,10 +454,51 @@ impl Engine {
                 law: Law::default(),
                 at,
                 ends: [engine.ports[at].map(place), [0; 2]],
+                slots: [[0; 4]; 4],
             }))
             .collect();
+        if !engine.pack() {
+            return Err(BuildError::Singular);
+        }
         engine.reset()?;
         Ok(engine)
+    }
+
+    /// List which entries of the jacobian the devices and Y touch, at DC or
+    /// not. Y keeps its zeros when a pot moves, since every pot conducts at any
+    /// position.
+    fn pack(&mut self) -> bool {
+        let (k, width) = (self.nodes.len(), self.volts.len());
+        let mut used = vec![false; k * width];
+        for dc in [true, false] {
+            if !self.build(dc) {
+                return false;
+            }
+            for (u, y) in used.iter_mut().zip(&self.m.y) {
+                *u |= *y != 0.;
+            }
+        }
+        for d in &self.devices {
+            let ends = || d.ends[..d.ports].iter().flatten();
+            for &r in ends().filter(|&&r| r < k) {
+                for &c in ends() {
+                    used[r * width + c] = true;
+                }
+            }
+        }
+        self.sparse = Sparse::new(k, width, |r, c| used[r * width + c]).expect("a small circuit");
+        self.jacobian = vec![0.; self.sparse.storage()];
+        self.m.packed = vec![0.; self.sparse.storage()];
+        for d in &mut self.devices {
+            for r in 0..d.ports {
+                for c in 0..d.ports {
+                    let ([a, b], [e, f]) = (d.ends[r], d.ends[c]);
+                    d.slots[r * 2 + c] = [(a, e), (b, f), (a, f), (b, e)]
+                        .map(|(r, c)| self.sparse.slot(r, c) as u16);
+                }
+            }
+        }
+        true
     }
 
     /// Split the junction nodes into unknowns and those a source holds, whose
@@ -508,7 +577,7 @@ impl Engine {
         self.m.linear = vec![0.; (k + f) * linear];
         self.m.output = vec![0.; (self.reactive.len() + self.probes.len()) * (linear + k)];
         self.m.block = vec![0.; k * k];
-        self.jacobian = vec![0.; width * width];
+        self.scratch = vec![0.; k * k];
         self.x = vec![0.; linear + k];
         self.volts = vec![0.; width];
         self.settled = vec![0.; width];
@@ -539,6 +608,18 @@ impl Engine {
         self.trial.fill(0.);
         if !self.newton() && !self.walk() {
             return Err(BuildError::OperatingPoint);
+        }
+        self.reached.copy_from_slice(&self.next);
+        self.trial.copy_from_slice(&self.reached);
+        self.tolerance = REST_TOLERANCE;
+        let refined = self.newton();
+        self.tolerance = TOLERANCE;
+        if !refined {
+            // Rounding can be coarser than that where ideal sources meet.
+            self.trial.copy_from_slice(&self.reached);
+            if !self.newton() {
+                return Err(BuildError::OperatingPoint);
+            }
         }
         self.accept();
         self.v.copy_from_slice(&self.next);
@@ -627,8 +708,11 @@ impl Engine {
         let Matrices {
             inverse,
             y,
+            packed,
             linear,
             output,
+            linear_blocks,
+            output_blocks,
             block,
             ..
         } = &mut self.m;
@@ -639,8 +723,7 @@ impl Engine {
                 block[r * k + c] = inverse[p * n + q];
             }
         }
-        // The jacobian doubles as scratch space here.
-        let scratch = &mut self.jacobian[..k * k];
+        let scratch = &mut self.scratch[..];
         scratch.fill(0.);
         for d in 0..k {
             scratch[d * k + d] = 1.;
@@ -653,6 +736,11 @@ impl Engine {
                 // Rounding residue where nothing connects two nodes.
                 *y = if x.abs() < 1e-16 { 0. } else { *x };
             }
+        }
+
+        // Not there yet while the engine is being put together.
+        if !packed.is_empty() && !self.sparse.gather(y, packed) {
+            return false;
         }
 
         let across = |c: usize, [p, q]: Pair| {
@@ -698,6 +786,8 @@ impl Engine {
                 *x = across(c, pair);
             }
         }
+        linear_blocks.set(linear, w);
+        output_blocks.set(output, w + k);
         true
     }
 
@@ -711,9 +801,9 @@ impl Engine {
     #[inline(always)]
     fn targets(&mut self) {
         let w = self.s.len() + self.sources.len();
-        for (t, row) in self.target.iter_mut().zip(self.m.linear.chunks_exact(w)) {
-            *t = dot(row, &self.x[..w]);
-        }
+        self.m
+            .linear_blocks
+            .apply(&self.x[..w], &mut self.target[..]);
         self.aim.copy_from_slice(&self.target);
     }
 
@@ -769,12 +859,11 @@ impl Engine {
     #[inline(always)]
     fn newton(&mut self) -> bool {
         let k = self.nodes.len();
-        let width = self.volts.len();
         self.volts[k..].copy_from_slice(&self.aim[k..]);
         for _ in 0..ITERATIONS {
             self.stats.iterations += 1;
             self.evaluate();
-            self.jacobian.copy_from_slice(&self.m.y);
+            self.jacobian.copy_from_slice(&self.m.packed);
             // Fixed entries of `rhs` are spare room for unconditional stamps.
             let rhs = &mut self.volts;
             rhs[..k].copy_from_slice(&self.aim[..k]);
@@ -786,25 +875,19 @@ impl Engine {
                     let mut i = p.i[r];
                     for c in 0..n {
                         let g = p.g[r * 2 + c];
-                        let [e, f] = d.ends[c];
                         i -= g * self.trial[d.at + c];
-                        j[a * width + e] += g;
-                        j[a * width + f] -= g;
-                        j[b * width + e] -= g;
-                        j[b * width + f] += g;
+                        let [ae, bf, af, be] = d.slots[r * 2 + c].map(usize::from);
+                        j[ae] += g;
+                        j[bf] += g;
+                        j[af] -= g;
+                        j[be] -= g;
                     }
                     rhs[a] -= i;
                     rhs[b] += i;
                 }
             }
             rhs[k..].copy_from_slice(&self.aim[k..]);
-            let (free, held) = rhs.split_at_mut(k);
-            if held.len() > 1 {
-                for (r, x) in free.iter_mut().enumerate() {
-                    *x -= dot(&j[r * width + k..(r + 1) * width], held);
-                }
-            }
-            if !solve_vector(j, width, free) || !free.iter().all(|v| v.is_finite()) {
+            if !self.sparse.solve(j, rhs, self.fused) || !rhs.iter().all(|v| v.is_finite()) {
                 return false;
             }
             for d in &self.devices {
@@ -814,8 +897,13 @@ impl Engine {
                 }
             }
             let mut done = !self.junctions.limit(&mut self.next, &self.trial);
-            for (a, b) in self.next.iter().zip(&self.trial) {
-                done &= (a - b).abs() <= TOLERANCE * (1. + a.abs());
+            let steps = self.next.iter().zip(&self.trial);
+            if done
+                && steps
+                    .clone()
+                    .any(|(a, b)| (a - b).abs() > self.tolerance * (1. + a.abs()))
+            {
+                done = self.carries_nothing();
             }
             if done {
                 return true;
@@ -823,6 +911,21 @@ impl Engine {
             self.trial.copy_from_slice(&self.next);
         }
         false
+    }
+
+    /// Whether the ports still moving carry too little current to matter. Parts
+    /// of a circuit behind junctions that are off have no definite voltage.
+    fn carries_nothing(&self) -> bool {
+        self.devices.iter().zip(&self.points).all(|(d, p)| {
+            (0..d.ports).all(|c| {
+                let (a, b) = (self.next[d.at + c], self.trial[d.at + c]);
+                // Undo the part of the conductance that Y holds.
+                let own = (p.g[c * 3] + SPLIT).abs();
+                let other = if d.ports == 2 { p.g[2 - c].abs() } else { 0. };
+                let step = (a - b).abs();
+                step <= self.tolerance * (1. + a.abs()) || step * (own + other) <= NO_CURRENT
+            })
+        })
     }
 
     /// Fallback: approach the target gradually from the last solution, then
@@ -1023,7 +1126,7 @@ impl Engine {
             std::mem::swap(&mut self.before[0], &mut self.v);
             self.v.copy_from_slice(&self.next);
             for k in 0..self.held.len() {
-                self.held[k] = dot(self.output_row(ns + k), &self.x);
+                self.held[k] = self.outputs[ns + k];
             }
         } else {
             self.stats.held += 1;
@@ -1106,9 +1209,10 @@ impl Engine {
         for (core, p) in self.cores.iter_mut().zip(&self.points[junctions..]) {
             core.accept(p.q[0]);
         }
+        self.m.output_blocks.apply(&self.x, &mut self.outputs);
         for k in 0..ns {
             let r = &self.reactive[k];
-            let now = self.conductance(r, false) * dot(self.output_row(k), &self.x);
+            let now = self.conductance(r, false) * self.outputs[k];
             (self.s_euler[k], self.s[k]) = if r.inductor {
                 (self.s[k] - now, self.s[k] - 2. * now)
             } else {
