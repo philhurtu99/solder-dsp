@@ -58,7 +58,8 @@ fn pot_divides() {
 
 #[test]
 fn bias_point_is_stationary() {
-    let text = include_str!("../models/common-emitter.net").replace(".probe out", ".probe c");
+    let text =
+        include_str!("../models/common-emitter-charge.net").replace(".probe out", ".probe c");
     let mut e = engine(&text, 48000.);
     let mut out = [0.];
     e.process(&[0.], &mut out);
@@ -74,41 +75,61 @@ fn bias_point_is_stationary() {
     );
 }
 
+fn abuse(name: &str, text: &str, rate: f64, mut seed: u32) {
+    let mut e = engine(text, rate);
+    let mut out = [0.];
+    for k in 0..25_000 {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        let noise = f64::from(seed) / f64::from(u32::MAX) * 2. - 1.;
+        let x = match k % 1000 {
+            0 => f64::NAN,
+            1 => f64::INFINITY,
+            2 => 1000.,
+            3 => -1000.,
+            _ => noise * 100.,
+        };
+        e.process(&[x], &mut out);
+        assert!(out[0].is_finite());
+    }
+    let s = e.stats();
+    println!("{name:14} {rate:6} Hz seed {seed:10}: {s:?}");
+    assert_eq!(s.held, 0, "{name} at {rate}");
+    // And it returns to work afterwards.
+    for _ in 0..5000 {
+        assert_eq!(e.process(&[0.], &mut out), Status::Converged);
+    }
+}
+
 #[test]
 fn survives_abuse() {
-    for (name, text) in [
-        ("diode", include_str!("../models/diode-clipper.net")),
-        ("npn", include_str!("../models/common-emitter.net")),
-        ("pnp", include_str!("../models/common-emitter-pnp.net")),
-        ("pair", include_str!("../models/diff-pair.net")),
-        ("mirror", include_str!("../models/diff-pair-mirror.net")),
-    ] {
-        let mut e = engine(text, 48000.);
-        let mut out = [0.];
-        let mut seed = 1u32;
-        for k in 0..100_000 {
-            seed ^= seed << 13;
-            seed ^= seed >> 17;
-            seed ^= seed << 5;
-            let noise = f64::from(seed) / f64::from(u32::MAX) * 2. - 1.;
-            let x = match k % 1000 {
-                0 => f64::NAN,
-                1 => f64::INFINITY,
-                2 => 1000.,
-                3 => -1000.,
-                _ => noise * 100.,
-            };
-            e.process(&[x], &mut out);
-            assert!(out[0].is_finite());
+    std::thread::scope(|scope| {
+        for (name, text) in [
+            ("diode", include_str!("../models/diode-clipper.net")),
+            ("npn", include_str!("../models/common-emitter.net")),
+            ("pnp", include_str!("../models/common-emitter-pnp.net")),
+            ("pair", include_str!("../models/diff-pair.net")),
+            ("mirror", include_str!("../models/diff-pair-mirror.net")),
+            ("storage", include_str!("../models/diode-storage.net")),
+            (
+                "npn charge",
+                include_str!("../models/common-emitter-charge.net"),
+            ),
+            (
+                "mirror charge",
+                include_str!("../models/diff-pair-mirror-charge.net"),
+            ),
+        ] {
+            scope.spawn(move || {
+                for rate in [48_000., 384_000.] {
+                    for seed in [1, 7, 12345, 987654321] {
+                        abuse(name, text, rate, seed);
+                    }
+                }
+            });
         }
-        let s = e.stats();
-        println!("{name}: {s:?}");
-        assert_eq!(s.held, 0, "{name}");
-        // And it returns to work afterwards.
-        for _ in 0..48000 {
-            assert_eq!(e.process(&[0.], &mut out), Status::Converged);
-        }
-    }
+    });
 }
 
 #[test]

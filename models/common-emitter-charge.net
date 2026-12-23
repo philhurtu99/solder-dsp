@@ -1,0 +1,15 @@
+NPN common-emitter stage with junction charge, fed from 10k
+Vcc vcc 0 DC 9
+Vin in 0 EXT audio
+Rs in s 10k
+Cin s b 1u
+R1 vcc b 68k
+R2 b 0 12k
+Rc vcc c 4.7k
+Re e 0 680
+Ce e 0 10u
+Q1 c b e QN
+Cout c out 1u
+Rl out 0 100k
+.model QN NPN(IS=10f BF=200 BR=4 VAF=80 CJE=20p VJE=0.75 MJE=0.35 CJC=8p VJC=0.7 MJC=0.33 TF=400p TR=50n)
+.probe out

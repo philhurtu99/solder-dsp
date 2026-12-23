@@ -6,10 +6,11 @@ junctions and solves those by Newton for each sample, in `f64`, without
 allocating.
 
 Supported: R, L, C, pots, DC and audio sources, voltage-controlled voltage
-sources, diodes, NPN and PNP transistors with the forward Early effect.
+sources, diodes, NPN and PNP transistors with the forward Early effect,
+junction capacitance and transit time.
 See `src/netlist.rs` for the syntax and `src/engine.rs` for the method.
 
-Not modelled yet: junction and diffusion capacitance, series resistances, high
+Not modelled yet: series resistances, high
 injection, op-amp saturation, JFETs, tubes, transformers. No oversampling is
 built in, so run the engine at the rate you need.
 
@@ -22,7 +23,7 @@ cargo run --release --example load
 
 `tests/ngspice.rs` compares waveforms with ngspice 47 and requires a peak error
 below 0.1% at 768 kHz, or 3 MHz for the clipped
-mirror-loaded pair, whose edges last about 3 µs. This checks that the equations are solved correctly. It
+mirror-loaded pair and the circuits with junction charge. This checks that the equations are solved correctly. It
 says nothing about how closely a netlist matches real hardware.
 
 `tools/reference.py [path/to/ngspice]` regenerates the stored waveforms. The

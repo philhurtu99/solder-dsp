@@ -11,10 +11,13 @@
 //! [ probes              ]       [ i ]
 //! ```
 //!
+//! Junction charge `q(v)` uses the same rule. Its current `2q/dt - h` depends
+//! only on the junction voltages, so it is part of `i` and adds no unknowns.
+//!
 //! Each sample solves `v = p + K i(v)` by Newton, where `K` is the block of
 //! `T` coupling junctions together, then updates `s` and the probes. `T` is
 //! rebuilt only when a pot moves.
-use crate::device::Device;
+use crate::device::{Device, Response};
 use crate::linalg::{dot, solve};
 use crate::netlist::{Kind, Netlist};
 use std::fmt;
@@ -106,15 +109,22 @@ pub struct Engine {
 
     s: Vec<f64>,
     v: Vec<f64>,
+    /// Charge history of each junction.
+    h: Vec<f64>,
+    /// 2/dt, or zero while finding the operating point.
+    rate: f64,
     held: Vec<f64>,
     // Per-sample workspace. `x` is [s | u | i], the columns of T.
     x: Vec<f64>,
     p: Vec<f64>,
     target: Vec<f64>,
     trial: Vec<f64>,
+    /// Last solution found along the way to the target.
+    reached: Vec<f64>,
     next: Vec<f64>,
     i: Vec<f64>,
     g: Vec<f64>,
+    q: Vec<f64>,
     jacobian: Vec<f64>,
     stats: Stats,
 }
@@ -246,11 +256,15 @@ impl Engine {
             },
             s: vec![0.; ns],
             v: vec![0.; np],
+            h: vec![0.; np],
+            q: vec![0.; np],
+            rate: 0.,
             held: vec![0.; probes.len()],
             x: vec![0.; columns],
             p: vec![0.; np],
             target: vec![0.; np],
             trial: vec![0.; np],
+            reached: vec![0.; np],
             next: vec![0.; np],
             i: vec![0.; np],
             g: vec![0.; devices.len() * 4],
@@ -276,6 +290,8 @@ impl Engine {
         }
         self.s.fill(0.);
         self.v.fill(0.);
+        self.h.fill(0.);
+        self.rate = 0.;
         self.x.fill(0.);
         let ns = self.s.len();
         self.x[ns] = 1.;
@@ -299,6 +315,11 @@ impl Engine {
         }
         if !self.build(false) {
             return Err(BuildError::Singular);
+        }
+        // No charge moves at rest, which leaves h = 2q/dt.
+        self.rate = 2. / self.dt;
+        for (h, q) in self.h.iter_mut().zip(&self.q) {
+            *h = self.rate * q;
         }
         self.dirty = false;
         self.stats = Stats::default();
@@ -387,11 +408,15 @@ impl Engine {
     /// Junction currents and conductances at `trial`, less the linear SPLIT.
     fn evaluate(&mut self) {
         for (k, &(at, d)) in self.devices.iter().enumerate() {
-            let (mut i, mut g) = d.eval(&self.trial[at..at + d.ports()]);
-            for q in 0..d.ports() {
-                i[q] += (GMIN - SPLIT) * self.trial[at + q];
-                g[q * 3] += GMIN - SPLIT;
+            let Response { mut i, mut g, q, c } = d.eval(&self.trial[at..at + d.ports()]);
+            for (g, c) in g.iter_mut().zip(c) {
+                *g += self.rate * c;
             }
+            for p in 0..d.ports() {
+                i[p] += (GMIN - SPLIT) * self.trial[at + p] + self.rate * q[p] - self.h[at + p];
+                g[p * 3] += GMIN - SPLIT;
+            }
+            self.q[at..at + d.ports()].copy_from_slice(&q[..d.ports()]);
             self.i[at..at + d.ports()].copy_from_slice(&i[..d.ports()]);
             self.g[k * 4..k * 4 + 4].copy_from_slice(&g);
         }
@@ -445,28 +470,37 @@ impl Engine {
         false
     }
 
-    /// Fallback: move from the last solution to the new target in small steps.
+    /// Fallback: move from the last solution to the new target in steps that
+    /// shrink when Newton fails. The number of attempts bounds the cost.
     fn walk(&mut self) -> bool {
+        const ATTEMPTS: usize = 64;
         let np = self.v.len();
         let columns = self.x.len();
-        for steps in [8, 64] {
-            self.trial.copy_from_slice(&self.v);
-            self.evaluate();
-            // The target for which the current v is exact, even after a pot move.
+        self.trial.copy_from_slice(&self.v);
+        self.evaluate();
+        // The target for which the current v is exact, even after a pot move.
+        for r in 0..np {
+            let k = &self.m.t[(r + 1) * columns - np..(r + 1) * columns];
+            self.x[columns - np + r] = self.v[r] - dot(k, &self.i);
+        }
+        self.reached.copy_from_slice(&self.v);
+        let (mut at, mut step) = (0f64, 0.125f64);
+        for _ in 0..ATTEMPTS {
+            let to = (at + step).min(1.);
             for r in 0..np {
-                let k = &self.m.t[(r + 1) * columns - np..(r + 1) * columns];
-                self.x[columns - np + r] = self.v[r] - dot(k, &self.i);
+                let start = self.x[columns - np + r];
+                self.p[r] = start + to * (self.target[r] - start);
             }
-            let ok = (1..=steps).all(|step| {
-                let f = step as f64 / steps as f64;
-                for r in 0..np {
-                    let start = self.x[columns - np + r];
-                    self.p[r] = start + f * (self.target[r] - start);
+            if self.newton() {
+                if to == 1. {
+                    return true;
                 }
-                self.newton()
-            });
-            if ok {
-                return true;
+                at = to;
+                step *= 2.;
+                self.reached.copy_from_slice(&self.trial);
+            } else {
+                step *= 0.25;
+                self.trial.copy_from_slice(&self.reached);
             }
         }
         false
@@ -538,6 +572,9 @@ impl Engine {
             self.v.copy_from_slice(&self.trial);
             let first = ns + nu;
             self.x[first..].copy_from_slice(&self.i);
+            for (h, q) in self.h.iter_mut().zip(&self.q) {
+                *h = 2. * self.rate * q - *h;
+            }
             for k in 0..ns {
                 let v = dot(self.row(np + k), &self.x);
                 let r = &self.reactive[k];

@@ -1,0 +1,21 @@
+NPN differential pair with current sink and PNP mirror load, with junction charge
+Vcc vcc 0 DC 15
+Vee vee 0 DC -15
+Vin in 0 EXT audio
+Rs in b1 1k
+Rb b2 0 1k
+* Mirror, lightly degenerated
+R3 vcc e3 100
+R4 vcc e4 100
+Q3 c1 c1 e3 QP
+Q4 out c1 e4 QP
+Q1 c1 b1 t QN
+Q2 out b2 t QN
+* Tail sink, about 1 mA
+R5 0 b5 14k
+Q5 b5 b5 vee QN
+Q6 t b5 vee QN
+Rl out 0 22k
+.model QN NPN(IS=10f BF=200 BR=4 VAF=80 CJE=20p VJE=0.75 MJE=0.35 CJC=8p VJC=0.7 MJC=0.33 TF=400p TR=50n)
+.model QP PNP(IS=1f BF=200 BR=4 VAF=100 CJE=20p VJE=0.75 MJE=0.35 CJC=10p VJC=0.7 MJC=0.4 TF=600p TR=50n)
+.probe out

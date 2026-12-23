@@ -9,4 +9,4 @@ mod linalg;
 mod netlist;
 
 pub use engine::{BuildError, Engine, Stats, Status};
-pub use netlist::{BjtModel, DiodeModel, Element, Kind, Netlist, ParseError};
+pub use netlist::{BjtModel, Depletion, DiodeModel, Element, Kind, Netlist, ParseError};

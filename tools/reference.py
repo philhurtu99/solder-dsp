@@ -4,6 +4,7 @@
 The same netlist file feeds both simulators. Only the EXT source is replaced
 by the sine that tests/ngspice.rs generates, and .probe lines are dropped.
 """
+import concurrent.futures
 import pathlib
 import subprocess
 import sys
@@ -21,11 +22,18 @@ CASES = [  # model, peak volts, hertz
     ("diff-pair", 1.0, 1000),
     ("diff-pair-mirror", 0.001, 1000),
     ("diff-pair-mirror", 1.0, 1000),
+    ("diode-storage", 5.0, 5000),
+    ("common-emitter-charge", 0.01, 20000),
+    ("common-emitter-charge", 0.5, 5000),
+    ("diff-pair-mirror-charge", 0.001, 20000),
+    ("diff-pair-mirror-charge", 1.0, 5000),
 ]
 RATE, SAMPLES = 48000, 480
 
 ngspice = sys.argv[1] if len(sys.argv) > 1 else "ngspice"
-for model, peak, hertz in CASES:
+
+def reference(case):
+    model, peak, hertz = case
     lines = []
     for line in (ROOT / "models" / f"{model}.net").read_text().splitlines():
         words = line.split()
@@ -39,7 +47,7 @@ for model, peak, hertz in CASES:
         lines += [
             ".options reltol=1e-6 abstol=1e-14 vntol=1e-9 method=trap",
             ".control",
-            f"tran {1 / RATE:.15g} {end:.15g} 0 {1 / RATE / 64:.15g}",
+            f"tran {1 / RATE:.15g} {end:.15g} 0 {1 / RATE / (64 if hertz <= 2000 else 256):.15g}",
             "linearize v(out)",
             "set wr_singlescale",
             "set numdgt=12",
@@ -54,11 +62,16 @@ for model, peak, hertz in CASES:
         try:
             rows = [r.split() for r in pathlib.Path(d, "out.txt").read_text().splitlines()]
         except FileNotFoundError:
-            sys.exit(f"{model}: ngspice failed\n{run.stdout}{run.stderr}")
+            raise RuntimeError(f"{model}: ngspice failed\n{run.stdout}{run.stderr}") from None
     values = [float(r[1]) for r in rows[:SAMPLES]]
     for k, r in enumerate(rows[:SAMPLES]):
         assert abs(float(r[0]) * RATE - k) < 1e-3, (model, k, r)
     assert len(values) == SAMPLES, (model, len(values))
     out = ROOT / "tests" / "fixtures" / f"{model}_{peak}_{hertz}.txt"
     out.write_text("".join(f"{v:.12e}\n" for v in values))
-    print(out.name, f"peak {max(map(abs, values)):.4f} V")
+    return f"{out.name} peak {max(map(abs, values)):.4f} V"
+
+
+with concurrent.futures.ThreadPoolExecutor(6) as pool:
+    for line in pool.map(reference, CASES):
+        print(line)

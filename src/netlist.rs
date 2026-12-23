@@ -9,16 +9,28 @@
 //! P       name top wiper bottom value param
 //! D       name anode cathode model
 //! Q       name collector base emitter model
-//! .model  name D|NPN|PNP (IS= N= BF= BR= VAF=)
+//! .model  name D (IS= N= CJO= VJ= M= TT=)
+//! .model  name NPN|PNP (IS= BF= BR= VAF= CJE= VJE= MJE= CJC= VJC= MJC= TF= TR=)
 //! .probe  node
 //! ```
 use std::collections::HashMap;
 use std::fmt;
 
+/// Depletion capacitance: zero-bias value, built-in potential and grading.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Depletion {
+    pub c: f64,
+    pub vj: f64,
+    pub m: f64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DiodeModel {
     pub is: f64,
     pub n: f64,
+    pub depletion: Depletion,
+    /// Transit time, in seconds.
+    pub tt: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,6 +40,11 @@ pub struct BjtModel {
     pub br: f64,
     /// Forward Early voltage, infinite when absent.
     pub vaf: f64,
+    pub be: Depletion,
+    pub bc: Depletion,
+    /// Forward and reverse transit times, in seconds.
+    pub tf: f64,
+    pub tr: f64,
     pub pnp: bool,
 }
 
@@ -146,16 +163,42 @@ fn model(tokens: &[&str]) -> Result<Kind, String> {
         "D" => Kind::Diode(DiodeModel {
             is: take("IS", 1e-14),
             n: take("N", 1.),
+            depletion: Depletion {
+                c: take("CJO", 0.),
+                vj: take("VJ", 1.),
+                m: take("M", 0.5),
+            },
+            tt: take("TT", 0.),
         }),
         t @ ("NPN" | "PNP") => Kind::Bjt(BjtModel {
             is: take("IS", 1e-16),
             bf: take("BF", 100.),
             br: take("BR", 1.),
             vaf: take("VAF", f64::INFINITY),
+            be: Depletion {
+                c: take("CJE", 0.),
+                vj: take("VJE", 0.75),
+                m: take("MJE", 0.33),
+            },
+            bc: Depletion {
+                c: take("CJC", 0.),
+                vj: take("VJC", 0.75),
+                m: take("MJC", 0.33),
+            },
+            tf: take("TF", 0.),
+            tr: take("TR", 0.),
             pnp: t == "PNP",
         }),
         t => return Err(format!("unknown model type '{t}'")),
     };
+    let gradings = match &kind {
+        Kind::Diode(m) => [m.depletion.m, 0.],
+        Kind::Bjt(m) => [m.be.m, m.bc.m],
+        _ => unreachable!(),
+    };
+    if gradings.iter().any(|&m| m >= 1.) {
+        return Err("junction grading must be below 1".into());
+    }
     // Refuse silently dropping a parameter that would change the sound.
     match p.keys().min() {
         Some(k) => Err(format!("model parameter '{k}' is not supported")),
@@ -326,7 +369,8 @@ mod tests {
             ("D1 a 0 nope", 2, "unknown model"),
             ("R1 a 0 1k\nr1 a 0 1k", 3, "duplicate"),
             ("R1 a 1k", 2, "wrong number"),
-            (".model D D(IS=1n CJO=4p)", 2, "CJO"),
+            (".model D D(IS=1n RS=4)", 2, "RS"),
+            (".model D D(M=1)", 2, "grading"),
             ("+ 1k", 2, "continue"),
         ] {
             let e = Netlist::parse(&format!("title\n{body}")).unwrap_err();

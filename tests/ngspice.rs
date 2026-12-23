@@ -49,10 +49,15 @@ fn matches_ngspice() {
         ("diff-pair", 1., 1000., 16),
         ("diff-pair-mirror", 0.001, 1000., 16),
         ("diff-pair-mirror", 1., 1000., 64),
+        ("diode-storage", 5., 5000., 64),
+        ("common-emitter-charge", 0.01, 20000., 64),
+        ("common-emitter-charge", 0.5, 5000., 64),
+        ("diff-pair-mirror-charge", 0.001, 20000., 64),
+        ("diff-pair-mirror-charge", 1., 5000., 64),
     ] {
         let e: Vec<f64> = [1, 4, fine].map(|o| error(model, peak, hertz, o)).into();
         println!(
-            "{model:20} {peak:5} V  peak error 1x {:.2e}  4x {:.2e}  {fine}x {:.2e}",
+            "{model:24} {peak:5} V  peak error 1x {:.2e}  4x {:.2e}  {fine}x {:.2e}",
             e[0], e[1], e[2]
         );
         failed |= e[2] > 1e-3;

@@ -4,7 +4,7 @@ use std::{hint::black_box, time::Instant};
 
 fn main() {
     println!(
-        "{:22} {:>10} {:>11} {:>12} {:>12}",
+        "{:24} {:>10} {:>11} {:>12} {:>12}",
         "circuit", "ns/sample", "iterations", "48k load", "8x load"
     );
     for (name, text, peak) in [
@@ -25,6 +25,11 @@ fn main() {
             include_str!("../models/diff-pair-mirror.net"),
             1.,
         ),
+        (
+            "diff-pair-mirror-charge",
+            include_str!("../models/diff-pair-mirror-charge.net"),
+            1.,
+        ),
     ] {
         const N: usize = 2_000_000;
         let rate = 384_000.;
@@ -40,7 +45,7 @@ fn main() {
         }
         let ns = start.elapsed().as_nanos() as f64 / N as f64;
         println!(
-            "{name:22} {ns:10.1} {:11.2} {:11.3}% {:11.3}%",
+            "{name:24} {ns:10.1} {:11.2} {:11.3}% {:11.3}%",
             e.stats().iterations as f64 / N as f64,
             ns * 48e3 / 1e7,
             ns * 384e3 / 1e7
