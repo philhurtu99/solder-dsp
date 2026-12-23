@@ -36,17 +36,23 @@ fn error(model: &str, peak: f64, hertz: f64, oversample: usize) -> f64 {
 #[test]
 fn matches_ngspice() {
     let mut failed = false;
-    for (model, peak, hertz) in [
-        ("rc", 1., 1000.),
-        ("rlc", 1., 2000.),
-        ("diode-clipper", 5., 1000.),
-        ("common-emitter", 0.01, 1000.),
-        ("common-emitter", 0.5, 1000.),
-        ("common-emitter-pnp", 0.5, 1000.),
+    // The last field is the oversampling at which the 0.1% limit applies. The
+    // clipped mirror slews in about 3 µs, so it needs a finer step.
+    for (model, peak, hertz, fine) in [
+        ("rc", 1., 1000., 16),
+        ("rlc", 1., 2000., 16),
+        ("diode-clipper", 5., 1000., 16),
+        ("common-emitter", 0.01, 1000., 16),
+        ("common-emitter", 0.5, 1000., 16),
+        ("common-emitter-pnp", 0.5, 1000., 16),
+        ("diff-pair", 0.01, 1000., 16),
+        ("diff-pair", 1., 1000., 16),
+        ("diff-pair-mirror", 0.001, 1000., 16),
+        ("diff-pair-mirror", 1., 1000., 64),
     ] {
-        let e: Vec<f64> = [1, 4, 16].map(|o| error(model, peak, hertz, o)).into();
+        let e: Vec<f64> = [1, 4, fine].map(|o| error(model, peak, hertz, o)).into();
         println!(
-            "{model:20} {peak:5} V  peak error 1x {:.2e}  4x {:.2e}  16x {:.2e}",
+            "{model:20} {peak:5} V  peak error 1x {:.2e}  4x {:.2e}  {fine}x {:.2e}",
             e[0], e[1], e[2]
         );
         failed |= e[2] > 1e-3;

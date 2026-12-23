@@ -21,7 +21,8 @@ cargo run --release --example load
 ## Validation
 
 `tests/ngspice.rs` compares waveforms with ngspice 47 and requires a peak error
-below 0.1% at 768 kHz. This checks that the equations are solved correctly. It
+below 0.1% at 768 kHz, or 3 MHz for the clipped
+mirror-loaded pair, whose edges last about 3 µs. This checks that the equations are solved correctly. It
 says nothing about how closely a netlist matches real hardware.
 
 `tools/reference.py [path/to/ngspice]` regenerates the stored waveforms. The

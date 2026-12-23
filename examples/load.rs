@@ -19,6 +19,12 @@ fn main() {
             include_str!("../models/common-emitter.net"),
             0.5,
         ),
+        ("diff-pair", include_str!("../models/diff-pair.net"), 1.),
+        (
+            "diff-pair-mirror",
+            include_str!("../models/diff-pair-mirror.net"),
+            1.,
+        ),
     ] {
         const N: usize = 2_000_000;
         let rate = 384_000.;

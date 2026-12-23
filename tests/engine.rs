@@ -80,6 +80,8 @@ fn survives_abuse() {
         ("diode", include_str!("../models/diode-clipper.net")),
         ("npn", include_str!("../models/common-emitter.net")),
         ("pnp", include_str!("../models/common-emitter-pnp.net")),
+        ("pair", include_str!("../models/diff-pair.net")),
+        ("mirror", include_str!("../models/diff-pair-mirror.net")),
     ] {
         let mut e = engine(text, 48000.);
         let mut out = [0.];

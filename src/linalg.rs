@@ -28,11 +28,17 @@ pub fn solve(a: &mut [f64], b: &mut [f64], n: usize, m: usize) -> bool {
             if f == 0. {
                 continue;
             }
-            for k in c + 1..n {
-                a[r * n + k] -= f * a[c * n + k];
+            // Slices let the compiler drop bounds checks and vectorize.
+            let (top, low) = a.split_at_mut(r * n);
+            for (x, y) in low[c + 1..n]
+                .iter_mut()
+                .zip(&top[c * n + c + 1..(c + 1) * n])
+            {
+                *x -= f * y;
             }
-            for k in 0..m {
-                b[r * m + k] -= f * b[c * m + k];
+            let (top, low) = b.split_at_mut(r * m);
+            for (x, y) in low[..m].iter_mut().zip(&top[c * m..(c + 1) * m]) {
+                *x -= f * y;
             }
         }
     }

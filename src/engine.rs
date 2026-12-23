@@ -21,6 +21,11 @@ use std::fmt;
 
 /// Shunts every junction, as SPICE does.
 const GMIN: f64 = 1e-12;
+/// Conductance moved from every junction into the linear system. Nodes that
+/// touch only junctions would otherwise hang on GMIN, and `K` near 1e12 Ω
+/// turns rounding into volts. `evaluate` subtracts it again, so the circuit is
+/// unchanged. The value only affects conditioning.
+const SPLIT: f64 = 1e-4;
 const TOLERANCE: f64 = 1e-8;
 const ITERATIONS: usize = 40;
 /// Fraction of a pot's track left at each end, to keep it from shorting.
@@ -224,7 +229,7 @@ impl Engine {
             }
         }
         for &p in &ports {
-            stamp(&mut base, n, p, GMIN);
+            stamp(&mut base, n, p, SPLIT);
         }
 
         let (np, ns, nu) = (ports.len(), reactive.len(), sources.len());
@@ -379,9 +384,14 @@ impl Engine {
         self.trial.copy_from_slice(&self.v);
     }
 
+    /// Junction currents and conductances at `trial`, less the linear SPLIT.
     fn evaluate(&mut self) {
         for (k, &(at, d)) in self.devices.iter().enumerate() {
-            let (i, g) = d.eval(&self.trial[at..at + d.ports()]);
+            let (mut i, mut g) = d.eval(&self.trial[at..at + d.ports()]);
+            for q in 0..d.ports() {
+                i[q] += (GMIN - SPLIT) * self.trial[at + q];
+                g[q * 3] += GMIN - SPLIT;
+            }
             self.i[at..at + d.ports()].copy_from_slice(&i[..d.ports()]);
             self.g[k * 4..k * 4 + 4].copy_from_slice(&g);
         }

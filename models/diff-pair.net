@@ -1,0 +1,13 @@
+NPN differential pair with resistive loads
+Vcc vcc 0 DC 15
+Vee vee 0 DC -15
+Vin in 0 EXT audio
+Rs in b1 1k
+Rb b2 0 1k
+Rc1 vcc c1 10k
+Rc2 vcc out 10k
+Rt t vee 14k
+Q1 c1 b1 t QN
+Q2 out b2 t QN
+.model QN NPN(IS=10f BF=200 BR=4 VAF=80)
+.probe out
