@@ -57,6 +57,8 @@ fn matches_ngspice() {
         ("op-amp", 1., 1000., 64),
         ("op-amp", 10., 1000., 64),
         ("op-amp", 14.5, 10000., 256),
+        ("transformer", 5., 200., 16),
+        ("transformer", 20., 50., 16),
     ] {
         let e: Vec<f64> = [1, 4, fine].map(|o| error(model, peak, hertz, o)).into();
         println!(

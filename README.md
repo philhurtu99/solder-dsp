@@ -7,8 +7,11 @@ allocating.
 
 Supported: R, L, C, pots, DC and audio sources, voltage-controlled voltage
 sources, diodes, NPN and PNP transistors with the forward Early effect,
-junction capacitance and transit time. Not modelled yet: series resistances,
-high injection, op-amps with saturation, JFETs, tubes and transformers.
+junction capacitance and transit time, and windings on magnetic cores with
+saturation and hysteresis. Not modelled yet: series resistances, high
+injection, op-amps with saturation, JFETs, tubes, and coupling between
+windings. A 1:1 transformer works with its secondary seen from the primary, as
+in `models/transformer.net`.
 
 ```rust
 let net = Netlist::parse(include_str!("../models/overdrive.net"))?;
@@ -35,6 +38,9 @@ below 0.1% at 768 kHz. Circuits with junction charge or hard clipping run at
 solved correctly. It says nothing about how closely a netlist matches real
 hardware. At audio rates the error is larger, mostly on fast clipping edges:
 the test prints it for 48 and 192 kHz.
+
+Hysteresis has no counterpart there. Unit tests check that its loops close and
+always lose energy.
 
 `tools/reference.py [path/to/ngspice]` regenerates the stored waveforms. The
 tests do not need ngspice.

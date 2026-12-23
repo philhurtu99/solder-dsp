@@ -30,8 +30,35 @@ CASES = [  # model, peak volts, hertz
     ("op-amp", 1.0, 1000),
     ("op-amp", 10.0, 1000),
     ("op-amp", 14.5, 10000),
+    ("transformer", 5.0, 200),
+    ("transformer", 20.0, 50),
 ]
 RATE, SAMPLES = 48000, 480
+
+def core(lines):
+    """Spell out magnetic cores, which ngspice lacks, as a current that depends
+    on the flux in a 1 F capacitor. Hysteresis is not translated."""
+    models, out = {}, []
+    for line in lines:
+        w = line.replace("(", " ").replace(")", " ").split()
+        if len(w) > 2 and w[0] == ".model" and w[2] == "CORE":
+            models[w[1]] = dict(p.split("=") for p in w[3:])
+            assert "IH" not in models[w[1]]
+        else:
+            out.append(line)
+    for k, line in enumerate(out):
+        w = line.split()
+        if w and w[0][0] == "L" and w[-1] in models:
+            m = models[w[-1]]
+            f, (name, a, b) = f"flux{k}", w[:3]
+            ramp = lambda x: f"ln(1+exp(({x}-{m['FLUX']})/{m['KNEE']}))"
+            out[k] = (
+                f"B{name}f 0 {f} I=V({a},{b})\nC{name}f {f} 0 1\nR{name}f {f} 0 1e12\n"
+                f"B{name} {a} {b} I=V({f})/{m['L']}+(1/{m['LSAT']}-1/{m['L']})*{m['KNEE']}"
+                f"*({ramp(f'V({f})')}-{ramp(f'-V({f})')})"
+            )
+    return out
+
 
 ngspice = sys.argv[1] if len(sys.argv) > 1 else "ngspice"
 
@@ -45,6 +72,7 @@ def reference(case):
         if "EXT" in words:
             line = f"{' '.join(words[:3])} DC 0 SIN(0 {peak} {hertz})"
         lines.append(line)
+    lines = core(lines)
     with tempfile.TemporaryDirectory() as d:
         end = (SAMPLES + 1) / RATE
         lines += [

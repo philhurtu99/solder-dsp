@@ -9,6 +9,9 @@
 //! one step is replaced by two backward Euler steps of half the length, which
 //! remove it. They have the same conductances, so the matrices still hold.
 //!
+//! Windings on magnetic cores are ports too, placed after the junctions: their
+//! current depends on the flux, which the same rule derives from the voltage.
+//!
 //! Everything linear is eliminated in advance. With `n` the voltages of the
 //! junction nodes and `M` mapping them to junction voltages, each sample solves
 //!
@@ -21,6 +24,7 @@
 //! Reactive voltages and probes then follow linearly from `s`, `u` and the
 //! currents injected into the nodes. The matrices are rebuilt only when a pot
 //! moves.
+use crate::core::Core;
 use crate::device::{Device, Junctions, Law, Response};
 use crate::linalg::{dot, solve, solve_vector};
 use crate::netlist::{Kind, Netlist};
@@ -125,7 +129,7 @@ struct Matrices {
 
 #[derive(Clone, Copy)]
 struct Placed {
-    /// 1 for a diode, 2 for a transistor.
+    /// 1 for a diode or a core, 2 for a transistor.
     ports: usize,
     law: Law,
     /// First port.
@@ -149,7 +153,11 @@ pub struct Engine {
     reactive: Vec<Reactive>,
     pots: Vec<Pot>,
     ports: Vec<Pair>,
+    /// Junction devices, then one entry per core.
     devices: Vec<Placed>,
+    /// Ports before this one are junctions, the rest are cores.
+    first_core: usize,
+    cores: Vec<Core>,
     junctions: Junctions,
     /// Columns of source injections: constant first, then the audio inputs.
     sources: Vec<Vec<(usize, f64)>>,
@@ -169,7 +177,7 @@ pub struct Engine {
     /// Junction voltages at the last five samples, latest first.
     v: Vec<f64>,
     before: [Vec<f64>; 4],
-    /// Charge history of each junction.
+    /// Charge history of each junction, flux history of each core.
     h: Vec<f64>,
     h_euler: Vec<f64>,
     /// Samples before ringing is looked for again.
@@ -241,6 +249,7 @@ impl Engine {
         let mut sources = vec![Vec::new(); 1 + net.inputs.len()];
         let (mut reactive, mut pots) = (Vec::new(), Vec::new());
         let (mut ports, mut devices): (Vec<Pair>, _) = (Vec::new(), Vec::new());
+        let (mut windings, mut cores) = (Vec::new(), Vec::new());
         let mut branch = nodes;
         for e in &net.elements {
             let k: Vec<_> = e.nodes.iter().map(|&x| at(x)).collect();
@@ -301,6 +310,10 @@ impl Engine {
                     devices.push((ports.len(), Device::Diode(m)));
                     ports.push(pair);
                 }
+                Kind::Core(m) => {
+                    windings.push(pair);
+                    cores.push(Core::new(m));
+                }
                 Kind::Bjt(m) => {
                     let (c, b, e) = (k[0], k[1], k[2]);
                     devices.push((ports.len(), Device::Bjt(m)));
@@ -312,6 +325,8 @@ impl Engine {
                 }
             }
         }
+        let first_core = ports.len();
+        ports.extend(windings);
         for &p in &ports {
             stamp(&mut base, n, p, SPLIT);
         }
@@ -349,7 +364,7 @@ impl Engine {
             trial: vec![0.; np],
             next: vec![0.; np],
             reached: vec![0.; np],
-            points: vec![Point::default(); devices.len()],
+            points: vec![Point::default(); devices.len() + cores.len()],
             jacobian: vec![],
             params: vec![0.5; net.params.len()],
             nodes: vec![],
@@ -360,6 +375,8 @@ impl Engine {
             pots,
             ports,
             devices: vec![],
+            first_core,
+            cores,
             junctions: Junctions::new(devices.iter().map(|&(_, d)| d)),
             sources,
             probes,
@@ -404,6 +421,12 @@ impl Engine {
                     ends: [ends(at), second],
                 }
             })
+            .chain((first_core..np).map(|at| Placed {
+                ports: 1,
+                law: Law::default(),
+                at,
+                ends: [engine.ports[at].map(place), [0; 2]],
+            }))
             .collect();
         engine.reset()?;
         Ok(engine)
@@ -539,6 +562,11 @@ impl Engine {
             for (k, h) in self.h[d.at..d.at + d.ports].iter_mut().enumerate() {
                 *h = self.rate * p.q[k];
             }
+        }
+        let junctions = self.devices.len() - self.cores.len();
+        for (k, core) in self.cores.iter_mut().enumerate() {
+            let at = self.first_core + k;
+            self.h[at] = core.rest(self.points[junctions + k].i[0]) - self.v[at] / self.rate;
         }
         for b in &mut self.before {
             b.copy_from_slice(&self.v);
@@ -692,10 +720,12 @@ impl Engine {
     /// Linearize every junction at `trial`, less the SPLIT already in Y.
     #[inline(always)]
     fn evaluate(&mut self) {
-        self.junctions.eval(&self.trial);
+        let (junctions, windings) = self.trial.split_at(self.first_core);
+        self.junctions.eval(junctions);
         let Junctions { e, depletion, .. } = &self.junctions;
         let (rate, share) = (self.share * self.rate, self.share);
-        for (d, point) in self.devices.iter().zip(&mut self.points) {
+        let count = self.devices.len() - self.cores.len();
+        for (d, point) in self.devices[..count].iter().zip(&mut self.points) {
             let at = d.at;
             let Response { mut i, mut g, q, c } = if d.ports == 1 {
                 d.law.diode(e[at], depletion[at])
@@ -711,6 +741,25 @@ impl Engine {
                 g[p * 3] += GMIN - SPLIT;
             }
             *point = Point { i, g, q, c };
+        }
+        let points = &mut self.points[count..];
+        let histories = &self.h[self.first_core..];
+        for (((core, v), h), point) in self.cores.iter().zip(windings).zip(histories).zip(points) {
+            // The charge fields hold the flux.
+            let per_volt = 0.5 * self.dt;
+            let flux = h + v * per_volt;
+            let [i, g] = if self.rate == 0. {
+                [v * Self::DC_INDUCTOR, Self::DC_INDUCTOR]
+            } else {
+                let [i, g] = core.respond(flux);
+                [i, g * per_volt]
+            };
+            *point = Point {
+                i: [i - SPLIT * v, 0.],
+                g: [g - SPLIT, 0., 0., 0.],
+                q: [flux, 0.],
+                c: [per_volt, 0., 0., 0.],
+            };
         }
     }
 
@@ -1045,12 +1094,17 @@ impl Engine {
             }
         }
         self.accept();
-        for (d, p) in self.devices.iter().zip(&self.points) {
+        let junctions = self.devices.len() - self.cores.len();
+        for (n, (d, p)) in self.devices.iter().zip(&self.points).enumerate() {
+            let rate = if n < junctions { self.rate } else { 1. };
             for k in 0..d.ports {
-                let (now, h) = (self.rate * p.q[k], &mut self.h[d.at + k]);
+                let (now, h) = (rate * p.q[k], &mut self.h[d.at + k]);
                 *h = 2. * now - *h;
                 self.h_euler[d.at + k] = now;
             }
+        }
+        for (core, p) in self.cores.iter_mut().zip(&self.points[junctions..]) {
+            core.accept(p.q[0]);
         }
         for k in 0..ns {
             let r = &self.reactive[k];

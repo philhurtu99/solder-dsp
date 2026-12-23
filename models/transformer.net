@@ -1,0 +1,11 @@
+Line output transformer, 1:1, driven hard enough to saturate its core
+* The secondary is seen from the primary: winding resistances, leakage and
+* load. Generic values.
+Vin in 0 EXT audio
+Rp in p 20
+L1 p 0 IRON
+Rs p s 20
+L2 s out 200u
+RL out 0 600
+.model IRON CORE(L=2 FLUX=50m KNEE=6m LSAT=10m)
+.probe out

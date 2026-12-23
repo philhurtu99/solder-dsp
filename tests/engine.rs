@@ -117,6 +117,47 @@ fn abuse(name: &str, text: &str, rate: f64, mut seed: u32) {
     }
 }
 
+/// A core with hysteresis, alone and behind an amplifier with an offset.
+const LAGGING: &str = "core
+Vin in 0 EXT audio
+R1 in out 20
+L1 out 0 IRON
+.model IRON CORE(L=2 FLUX=50m KNEE=6m LSAT=10m IH=1m FH=10m)
+.probe out";
+const DRIVEN: &str = "stage
+Vcc vcc 0 12
+Vin in 0 EXT audio
+C1 in b 1u
+R1 vcc b 47k
+R2 b 0 10k
+Q1 c b e QN
+R3 e 0 470
+C2 c 0 100p
+L1 vcc c IRON
+R4 vcc c 5k
+.model QN NPN(IS=10f BF=200 VAF=80 CJE=10p CJC=4p TF=400p)
+.model IRON CORE(L=10 FLUX=0.2 IH=0.1m)
+.probe c";
+
+#[test]
+fn a_core_rests_with_the_bias_through_it() {
+    let mut e = engine(DRIVEN, 48000.);
+    let mut out = [0.];
+    for _ in 0..48000 {
+        e.process(&[0.], &mut out);
+        assert!((out[0] - 12.).abs() < 1e-3, "{}", out[0]);
+    }
+    let mut e = engine(LAGGING, 48000.);
+    let before = COUNT.with(Cell::get);
+    for k in 0..4800 {
+        e.process(&[20. * (k as f64 * 0.01).sin()], &mut out);
+    }
+    e.reset().unwrap();
+    e.process(&[0.], &mut out);
+    assert_eq!(COUNT.with(Cell::get), before);
+    assert_eq!(out[0], 0.);
+}
+
 #[test]
 fn survives_abuse() {
     std::thread::scope(|scope| {
@@ -129,6 +170,9 @@ fn survives_abuse() {
             ("op-amp", include_str!("../models/op-amp.net")),
             ("overdrive", include_str!("../models/overdrive.net")),
             ("storage", include_str!("../models/diode-storage.net")),
+            ("transformer", include_str!("../models/transformer.net")),
+            ("lagging core", LAGGING),
+            ("driven core", DRIVEN),
             (
                 "npn charge",
                 include_str!("../models/common-emitter-charge.net"),

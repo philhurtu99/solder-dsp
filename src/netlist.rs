@@ -3,6 +3,7 @@
 //!
 //! ```text
 //! R C L   name a b value
+//! L       name a b model           (winding on a magnetic core)
 //! V I     name plus minus DC value   (or just the value)
 //! V I     name plus minus EXT input  (audio input, in volts or amperes)
 //! E       name out+ out- in+ in- gain
@@ -11,6 +12,7 @@
 //! Q       name collector base emitter model
 //! .model  name D (IS= N= CJO= VJ= M= TT=)
 //! .model  name NPN|PNP (IS= BF= BR= VAF= CJE= VJE= MJE= CJC= VJC= MJC= TF= TR=)
+//! .model  name CORE (L= FLUX= KNEE= LSAT= IH= FH=)
 //! .probe  node
 //! ```
 use std::collections::HashMap;
@@ -48,6 +50,23 @@ pub struct BjtModel {
     pub pnp: bool,
 }
 
+/// A winding on a magnetic core. Flux linkages are in volt-seconds, seen from
+/// this winding.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CoreModel {
+    /// Inductance well below saturation, in henries.
+    pub l: f64,
+    /// Flux linkage around which the core saturates, and the width of the knee.
+    pub flux: f64,
+    pub knee: f64,
+    /// Inductance left past saturation.
+    pub lsat: f64,
+    /// Hysteresis: current that lags the flux, and the flux change over which
+    /// it follows a reversal.
+    pub ih: f64,
+    pub fh: f64,
+}
+
 /// Node 0 is ground.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
@@ -64,6 +83,7 @@ pub enum Kind {
     Pot(f64, usize),
     Diode(DiodeModel),
     Bjt(BjtModel),
+    Core(CoreModel),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -189,12 +209,31 @@ fn model(tokens: &[&str]) -> Result<Kind, String> {
             tr: take("TR", 0.),
             pnp: t == "PNP",
         }),
+        "CORE" => {
+            let mut need = |k: &str| match take(k, 0.) {
+                0. => Err(format!("a core needs {k}=")),
+                v => Ok(v),
+            };
+            let (l, flux) = (need("L")?, need("FLUX")?);
+            let core = CoreModel {
+                l,
+                flux,
+                knee: take("KNEE", 0.1 * flux),
+                lsat: take("LSAT", 1e-3 * l),
+                ih: take("IH", 0.),
+                fh: take("FH", 0.1 * flux),
+            };
+            if core.lsat >= l {
+                return Err("LSAT must be below L".into());
+            }
+            Kind::Core(core)
+        }
         t => return Err(format!("unknown model type '{t}'")),
     };
     let gradings = match &kind {
         Kind::Diode(m) => [m.depletion.m, 0.],
         Kind::Bjt(m) => [m.be.m, m.bc.m],
-        _ => unreachable!(),
+        _ => [0.; 2],
     };
     if gradings.iter().any(|&m| m >= 1.) {
         return Err("junction grading must be below 1".into());
@@ -297,7 +336,7 @@ impl Netlist {
         let kind = match letter {
             'R' => Kind::Resistor(positive(a[0])?),
             'C' => Kind::Capacitor(positive(a[0])?),
-            'L' => Kind::Inductor(positive(a[0])?),
+            'L' if number(a[0]).is_ok() => Kind::Inductor(positive(a[0])?),
             'E' => Kind::Vcvs(number(a[0])?),
             'P' => Kind::Pot(positive(a[0])?, index(&mut self.params, a[1])),
             'V' | 'I' if a[0].eq_ignore_ascii_case("ext") && a.len() == 2 => {
@@ -323,7 +362,12 @@ impl Netlist {
                 let m = models
                     .get(&a[0].to_ascii_uppercase())
                     .ok_or_else(|| format!("unknown model '{}'", a[0]))?;
-                if matches!(m, Kind::Diode(_)) != (letter == 'D') {
+                let fits = match m {
+                    Kind::Diode(_) => 'D',
+                    Kind::Core(_) => 'L',
+                    _ => 'Q',
+                };
+                if fits != letter {
                     return Err(format!("model '{}' does not fit '{name}'", a[0]));
                 }
                 m.clone()
@@ -372,6 +416,9 @@ mod tests {
             (".model D D(IS=1n RS=4)", 2, "RS"),
             (".model D D(M=1)", 2, "grading"),
             ("+ 1k", 2, "continue"),
+            (".model C CORE(L=1)", 2, "FLUX"),
+            ("D1 a 0 C\n.model C CORE(L=1 FLUX=1)", 2, "fit"),
+            ("L1 a 0 nope", 2, "unknown model"),
         ] {
             let e = Netlist::parse(&format!("title\n{body}")).unwrap_err();
             assert_eq!(e.line, line, "{e}");
