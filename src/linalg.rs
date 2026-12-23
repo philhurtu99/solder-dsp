@@ -73,18 +73,21 @@ pub fn solve_vector(a: &mut [f64], width: usize, b: &mut [f64]) -> bool {
             b.swap(p, c);
         }
         let (top, low) = a.split_at_mut((c + 1) * width);
-        let pivot = &top[c * width + c..c * width + n];
-        if !pivot[0].is_finite() || pivot[0].abs() < 1e-30 {
+        // Whole rows of vectors. What lands left of the diagonal or past the
+        // last column is never read.
+        let start = c & !3;
+        let pivot = &top[c * width + start..];
+        let diagonal = pivot[c - start];
+        if !diagonal.is_finite() || diagonal.abs() < 1e-30 {
             return false;
         }
-        let inverse = 1. / pivot[0];
+        let inverse = 1. / diagonal;
         for (r, row) in low.chunks_exact_mut(width).take(n - c - 1).enumerate() {
-            let row = &mut row[c..n];
-            if row[0] == 0. {
+            if row[c] == 0. {
                 continue;
             }
-            let f = row[0] * inverse;
-            for (x, y) in row[1..].iter_mut().zip(&pivot[1..]) {
+            let f = row[c] * inverse;
+            for (x, y) in row[start..].iter_mut().zip(pivot) {
                 *x -= f * y;
             }
             b[c + 1 + r] -= f * b[c];

@@ -23,53 +23,78 @@ pub struct Response {
     pub c: [f64; 4],
 }
 
-/// The part every junction shares, one entry per port so that it vectorizes:
-/// the exponential law and the depletion charge.
+/// The part every junction shares, the exponential law and the depletion
+/// charge, laid out to be evaluated four ports at a time.
 #[derive(Default)]
 pub struct Junctions {
     ports: Vec<Port>,
+    lanes: Vec<Lanes>,
     charged: bool,
+    #[cfg(target_arch = "x86_64")]
+    wide: bool,
     /// exp(v/vt) and its derivative with respect to v/vt.
     pub e: Vec<[f64; 2]>,
     /// Depletion charge and capacitance.
     pub depletion: Vec<[f64; 2]>,
 }
 
+/// What limiting needs.
 #[derive(Clone, Copy)]
 struct Port {
     vt: f64,
-    per_vt: f64,
     /// Voltage above which Newton steps are limited.
     critical: f64,
-    c: f64,
-    per_vj: f64,
-    m: f64,
+}
+
+/// The exponential goes on linearly past this many thermal voltages, so that
+/// a wild iterate stays finite.
+const MAX: f64 = 80.;
+/// Below this the junction is off. Going further only makes denormals, which
+/// are very slow to compute with.
+const MIN: f64 = -100.;
+const WIDTH: usize = 4;
+type Lane = [f64; WIDTH];
+
+#[derive(Clone, Copy, Default)]
+struct Lanes {
+    per_vt: Lane,
+    c: Lane,
+    per_vj: Lane,
+    m: Lane,
     /// vj / (1 - m)
-    scale: f64,
+    scale: Lane,
     /// Past the knee the capacitance goes on linearly, as in SPICE with
     /// FC = 0.5.
-    knee: f64,
-    c_knee: f64,
-    slope: f64,
+    knee: Lane,
+    c_knee: Lane,
+    slope: Lane,
 }
 
 impl Junctions {
     pub fn new(devices: impl Iterator<Item = Device>) -> Self {
         let mut ports = Vec::new();
+        let mut lanes: Vec<Lanes> = Vec::new();
+        let mut charged = false;
         for d in devices {
             let mut add = |is: f64, vt: f64, j: &Depletion| {
+                let k = ports.len() % WIDTH;
+                if k == 0 {
+                    lanes.push(Lanes::default());
+                }
+                let l = lanes.last_mut().unwrap();
                 let c_knee = j.c * 0.5f64.powf(-j.m);
+                l.per_vt[k] = 1. / vt;
+                l.c[k] = j.c;
+                l.per_vj[k] = 1. / j.vj;
+                l.m[k] = j.m;
+                l.scale[k] = j.vj / (1. - j.m);
+                l.knee[k] = 0.5 * j.vj;
+                l.c_knee[k] = c_knee;
+                l.slope[k] = c_knee * j.m / (0.5 * j.vj);
+                charged |= j.c > 0.;
                 ports.push(Port {
                     vt,
-                    per_vt: 1. / vt,
                     critical: vt * (vt / (std::f64::consts::SQRT_2 * is)).ln(),
-                    c: j.c,
-                    per_vj: 1. / j.vj,
-                    m: j.m,
-                    scale: j.vj / (1. - j.m),
-                    knee: 0.5 * j.vj,
-                    c_knee,
-                    slope: c_knee * j.m / (0.5 * j.vj),
                 });
             };
             match d {
@@ -80,34 +105,96 @@ impl Junctions {
                 }
             }
         }
+        let padded = lanes.len() * WIDTH;
         Self {
-            charged: ports.iter().any(|p| p.c > 0.),
-            e: vec![[0.; 2]; ports.len()],
-            depletion: vec![[0.; 2]; ports.len()],
+            charged,
+            #[cfg(target_arch = "x86_64")]
+            wide: crate::math::wide::available(),
+            e: vec![[0.; 2]; padded],
+            depletion: vec![[0.; 2]; padded],
+            lanes,
             ports,
         }
     }
 
+    /// Fill `e` and `depletion` for the port voltages `v`.
     #[inline(always)]
     pub fn eval(&mut self, v: &[f64]) {
-        // Continue linearly past e^80 so a wild iterate stays finite.
-        const MAX: f64 = 80.;
-        for ((e, p), v) in self.e.iter_mut().zip(&self.ports).zip(v) {
-            let x = v * p.per_vt;
-            let d = exp(x.min(MAX));
-            *e = [d + d * (x - MAX).max(0.), d];
+        #[cfg(target_arch = "x86_64")]
+        if self.wide {
+            // SAFETY: `wide` is only set when the CPU has AVX2 and FMA.
+            return unsafe { self.eval_wide(v) };
         }
-        if !self.charged {
-            return;
+        self.eval_each(v);
+    }
+
+    fn eval_each(&mut self, v: &[f64]) {
+        for (n, &v) in v.iter().enumerate() {
+            let (l, k) = (&self.lanes[n / WIDTH], n % WIDTH);
+            let x = v * l.per_vt[k];
+            let d = exp(x.clamp(MIN, MAX));
+            self.e[n] = [d + d * (x - MAX).max(0.), d];
+            if self.charged {
+                let s = 1. - v.min(l.knee[k]) * l.per_vj[k];
+                let c = l.c[k] * exp(-l.m[k] * ln(s));
+                let d = (v - l.knee[k]).max(0.);
+                let q = (l.c[k] - c * s) * l.scale[k];
+                self.depletion[n] = [
+                    q + d * (l.c_knee[k] + 0.5 * l.slope[k] * d),
+                    c + l.slope[k] * d,
+                ];
+            }
         }
-        for ((out, p), v) in self.depletion.iter_mut().zip(&self.ports).zip(v) {
-            let s = 1. - v.min(p.knee) * p.per_vj;
-            let c = p.c * exp(-p.m * ln(s));
-            let d = (v - p.knee).max(0.);
-            *out = [
-                (p.c - c * s) * p.scale + d * (p.c_knee + 0.5 * p.slope * d),
-                c + p.slope * d,
-            ];
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    fn eval_wide(&mut self, v: &[f64]) {
+        use crate::math::wide;
+        use std::arch::x86_64::*;
+        let set = _mm256_set1_pd;
+        // SAFETY: a `Lane` is exactly the 32 bytes read or written.
+        let load = |x: &Lane| unsafe { _mm256_loadu_pd(x.as_ptr()) };
+        let pairs = |out: &mut [[f64; 2]; WIDTH], a: __m256d, b: __m256d| {
+            let (mut x, mut y) = ([0.; WIDTH], [0.; WIDTH]);
+            // SAFETY: as above.
+            unsafe {
+                _mm256_storeu_pd(x.as_mut_ptr(), a);
+                _mm256_storeu_pd(y.as_mut_ptr(), b);
+            }
+            for k in 0..WIDTH {
+                out[k] = [x[k], y[k]];
+            }
+        };
+        let zero = _mm256_setzero_pd();
+        let e = self.e.as_chunks_mut::<WIDTH>().0.iter_mut();
+        let depletion = self.depletion.as_chunks_mut::<WIDTH>().0.iter_mut();
+        for (((l, v), e), depletion) in self.lanes.iter().zip(v.chunks(WIDTH)).zip(e).zip(depletion)
+        {
+            let mut padded = [0.; WIDTH];
+            for (p, v) in padded.iter_mut().zip(v) {
+                *p = *v;
+            }
+            let v = load(&padded);
+            let x = _mm256_mul_pd(v, load(&l.per_vt));
+            let d = wide::exp(_mm256_max_pd(_mm256_min_pd(x, set(MAX)), set(MIN)));
+            let over = _mm256_max_pd(_mm256_sub_pd(x, set(MAX)), zero);
+            pairs(e, _mm256_fmadd_pd(d, over, d), d);
+            if !self.charged {
+                continue;
+            }
+            let (knee, slope) = (load(&l.knee), load(&l.slope));
+            let s = _mm256_fnmadd_pd(_mm256_min_pd(v, knee), load(&l.per_vj), set(1.));
+            let power = _mm256_mul_pd(load(&l.m), wide::ln(s));
+            let c = _mm256_mul_pd(load(&l.c), wide::exp(_mm256_sub_pd(zero, power)));
+            let d = _mm256_max_pd(_mm256_sub_pd(v, knee), zero);
+            let q = _mm256_mul_pd(_mm256_fnmadd_pd(c, s, load(&l.c)), load(&l.scale));
+            let rise = _mm256_fmadd_pd(_mm256_mul_pd(set(0.5), slope), d, load(&l.c_knee));
+            pairs(
+                depletion,
+                _mm256_fmadd_pd(d, rise, q),
+                _mm256_fmadd_pd(slope, d, c),
+            );
         }
     }
 
@@ -144,47 +231,83 @@ impl Device {
         }
     }
 
-    /// Combine the shared junction terms, given for this device's ports.
-    #[inline(always)]
-    pub fn respond(&self, v: &[f64], e: &[[f64; 2]], depletion: &[[f64; 2]]) -> Response {
+    pub fn law(&self) -> Law {
         match self {
-            Device::Diode(m) => {
-                let vt = m.n * VT;
-                let (i, g) = (m.is * (e[0][0] - 1.), m.is * e[0][1] / vt);
-                let [q, c] = depletion[0];
-                Response {
-                    i: [i, 0.],
-                    g: [g, 0., 0., 0.],
-                    q: [q + m.tt * i, 0.],
-                    c: [c + m.tt * g, 0., 0., 0.],
-                }
-            }
-            Device::Bjt(m) => {
-                let ([ef, df], [er, dr]) = (e[0], e[1]);
-                let (gf, gr) = (m.is * df * (1. / VT), m.is * dr * (1. / VT));
-                // Transport current, scaled by the forward Early effect.
-                // An infinite Early voltage gives k = 0.
-                let k = 1. / m.vaf;
-                let early = 1. - v[1] * k;
-                let icc = m.is * (ef - er);
-                let it = icc * early;
-                let (it_f, it_r) = (gf * early, -gr * early - icc * k);
-                let (forward, reverse) = (m.is * (ef - 1.), m.is * (er - 1.));
-                let (ibe, ibc) = (forward / m.bf, reverse / m.br);
-                // Stored charge: depletion, plus transit time × current.
-                let ([qe, ce], [qc, cc]) = (depletion[0], depletion[1]);
-                Response {
-                    i: [it + ibe, ibc - it],
-                    g: [it_f + gf / m.bf, it_r, -it_f, gr / m.br - it_r],
-                    q: [qe + m.tf * forward * early, qc + m.tr * reverse],
-                    c: [
-                        ce + m.tf * gf * early,
-                        -m.tf * forward * k,
-                        0.,
-                        cc + m.tr * gr,
-                    ],
-                }
-            }
+            Device::Diode(m) => Law {
+                is: m.is,
+                per_vt: 1. / (m.n * VT),
+                tf: m.tt,
+                ..Law::default()
+            },
+            Device::Bjt(m) => Law {
+                is: m.is,
+                per_vt: 1. / VT,
+                per_bf: 1. / m.bf,
+                per_br: 1. / m.br,
+                // Zero for an infinite Early voltage.
+                per_vaf: 1. / m.vaf,
+                tf: m.tf,
+                tr: m.tr,
+            },
+        }
+    }
+}
+
+/// Model parameters in the form the equations use them.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Law {
+    is: f64,
+    per_vt: f64,
+    per_bf: f64,
+    per_br: f64,
+    per_vaf: f64,
+    tf: f64,
+    tr: f64,
+}
+
+impl Law {
+    /// A diode, from its shared junction terms.
+    #[inline(always)]
+    pub fn diode(&self, e: [f64; 2], [q, c]: [f64; 2]) -> Response {
+        let (i, g) = (self.is * (e[0] - 1.), self.is * e[1] * self.per_vt);
+        Response {
+            i: [i, 0.],
+            g: [g, 0., 0., 0.],
+            q: [q + self.tf * i, 0.],
+            c: [c + self.tf * g, 0., 0., 0.],
+        }
+    }
+
+    /// A transistor, from the shared terms of both junctions and the
+    /// base-collector voltage.
+    #[inline(always)]
+    pub fn bjt(&self, vbc: f64, e: [[f64; 2]; 2], depletion: [[f64; 2]; 2]) -> Response {
+        let [[ef, df], [er, dr]] = e;
+        let g = self.is * self.per_vt;
+        let (gf, gr) = (g * df, g * dr);
+        // Transport current, scaled by the forward Early effect.
+        let early = 1. - vbc * self.per_vaf;
+        let icc = self.is * (ef - er);
+        let it = icc * early;
+        let (it_f, it_r) = (gf * early, -gr * early - icc * self.per_vaf);
+        let (forward, reverse) = (self.is * (ef - 1.), self.is * (er - 1.));
+        // Stored charge: depletion, plus transit time × current.
+        let [[qe, ce], [qc, cc]] = depletion;
+        Response {
+            i: [it + forward * self.per_bf, reverse * self.per_br - it],
+            g: [
+                it_f + gf * self.per_bf,
+                it_r,
+                -it_f,
+                gr * self.per_br - it_r,
+            ],
+            q: [qe + self.tf * forward * early, qc + self.tr * reverse],
+            c: [
+                ce + self.tf * it_f,
+                -self.tf * forward * self.per_vaf,
+                0.,
+                cc + self.tr * gr,
+            ],
         }
     }
 }
@@ -227,7 +350,13 @@ mod tests {
             let mut j = Junctions::new(std::iter::once(d));
             let mut eval = |v: [f64; 2]| {
                 j.eval(&v);
-                d.respond(&v, &j.e, &j.depletion)
+                match d {
+                    Device::Diode(_) => d.law().diode(j.e[0], j.depletion[0]),
+                    Device::Bjt(_) => {
+                        let depletion = [j.depletion[0], j.depletion[1]];
+                        d.law().bjt(v[1], [j.e[0], j.e[1]], depletion)
+                    }
+                }
             };
             let at = eval(v);
             for col in 0..d.ports() {
@@ -242,6 +371,40 @@ mod tests {
                     let (g, c) = (at.g[r * 2 + col], at.c[r * 2 + col]);
                     assert!((di - g).abs() < 1e-6 * di.abs() + 1e-10, "{v:?} g{r}{col}");
                     assert!((dq - c).abs() < 1e-6 * dq.abs() + 1e-18, "{v:?} c{r}{col}");
+                }
+            }
+        }
+    }
+
+    /// The path for CPUs without AVX2 is otherwise never run on one that has it.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn both_kernels_agree() {
+        let model = |c, m| DiodeModel {
+            is: 1e-12,
+            n: 1.5,
+            depletion: Depletion { c, vj: 0.7, m },
+            tt: 0.,
+        };
+        // Five ports, so that the last group is incomplete.
+        let devices = [0., 1e-12, 5e-12, 2e-11, 1e-10].map(|c| Device::Diode(model(c, 0.4)));
+        let mut j = Junctions::new(devices.into_iter());
+        if !j.wide {
+            return;
+        }
+        for k in -3000..500 {
+            let v: Vec<f64> = (0..5).map(|p| f64::from(k + p) * 0.01).collect();
+            j.eval_each(&v);
+            let (e, depletion) = (j.e.clone(), j.depletion.clone());
+            // SAFETY: `wide` says the features are there.
+            unsafe { j.eval_wide(&v) };
+            for p in 0..5 {
+                for n in 0..2 {
+                    let near = |a: f64, b: f64, floor: f64| {
+                        assert!((a - b).abs() <= 1e-13 * a.abs() + floor, "{v:?}: {a} {b}");
+                    };
+                    near(e[p][n], j.e[p][n], 0.);
+                    near(depletion[p][n], j.depletion[p][n], 1e-26);
                 }
             }
         }

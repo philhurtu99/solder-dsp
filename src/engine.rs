@@ -4,6 +4,11 @@
 //! linear system plus one history current `s`. Junction charge `q(v)` follows
 //! the same rule and is simply part of the junction current `i`.
 //!
+//! The trapezoidal rule never damps a mode much faster than the step: after an
+//! abrupt change such nodes flip sign every sample. When that pattern shows,
+//! one step is replaced by two backward Euler steps of half the length, which
+//! remove it. They have the same conductances, so the matrices still hold.
+//!
 //! Everything linear is eliminated in advance. With `n` the voltages of the
 //! junction nodes and `M` mapping them to junction voltages, each sample solves
 //!
@@ -16,7 +21,7 @@
 //! Reactive voltages and probes then follow linearly from `s`, `u` and the
 //! currents injected into the nodes. The matrices are rebuilt only when a pot
 //! moves.
-use crate::device::{Device, Junctions, Response};
+use crate::device::{Device, Junctions, Law, Response};
 use crate::linalg::{dot, solve, solve_vector};
 use crate::netlist::{Kind, Netlist};
 use std::fmt;
@@ -27,6 +32,12 @@ const GMIN: f64 = 1e-12;
 /// back in `evaluate`. Nodes that touch only junctions would otherwise hang on
 /// GMIN, where rounding turns into volts. It only affects conditioning.
 const SPLIT: f64 = 1e-4;
+/// Least size of ringing worth removing, in volts, and the samples needed to
+/// recognize it.
+const RINGING: usize = 5;
+const RINGING_SIZE: f64 = 1e-4;
+/// Largest ratio between successive swings of steady ringing.
+const STEADY: f64 = 1.25;
 /// Newton solutions allowed along one fallback path.
 const ATTEMPTS: usize = 24;
 /// Largest last Newton step, in volts. Convergence is quadratic and the
@@ -53,6 +64,8 @@ pub struct Stats {
     pub iterations: u64,
     /// Samples that needed smaller steps toward the new input.
     pub continued: u64,
+    /// Steps replaced to remove numerical ringing.
+    pub damped: u64,
     pub held: u64,
 }
 
@@ -112,7 +125,9 @@ struct Matrices {
 
 #[derive(Clone, Copy)]
 struct Placed {
-    device: Device,
+    /// 1 for a diode, 2 for a transistor.
+    ports: usize,
+    law: Law,
     /// First port.
     at: usize,
     /// Indices into `volts` for the two ends of each port.
@@ -146,13 +161,19 @@ pub struct Engine {
     dirty: bool,
     m: Matrices,
 
-    /// Reactive histories.
+    /// Reactive histories, for a trapezoidal and for a half Euler step.
     s: Vec<f64>,
-    /// Junction voltages at the last three samples, latest first.
+    s_euler: Vec<f64>,
+    /// Sources at the last sample.
+    u: Vec<f64>,
+    /// Junction voltages at the last five samples, latest first.
     v: Vec<f64>,
-    before: [Vec<f64>; 2],
+    before: [Vec<f64>; 4],
     /// Charge history of each junction.
     h: Vec<f64>,
+    h_euler: Vec<f64>,
+    /// Samples before ringing is looked for again.
+    rest: usize,
     /// 2/dt, or zero while finding the operating point.
     rate: f64,
     /// Share of the junction charge current in effect. Below 1 only inside
@@ -308,12 +329,16 @@ impl Engine {
             },
             s: vec![0.; ns],
             v: vec![0.; np],
-            before: [vec![0.; np], vec![0.; np]],
+            before: std::array::from_fn(|_| vec![0.; np]),
+            s_euler: vec![0.; ns],
+            u: vec![0.; nu],
+            h_euler: vec![0.; np],
+            rest: 0,
             h: vec![0.; np],
             rate: 0.,
             share: 1.,
             #[cfg(target_arch = "x86_64")]
-            wide: std::arch::is_x86_feature_detected!("avx2"),
+            wide: crate::math::wide::available(),
             held: vec![0.; probes.len()],
             x: vec![],
             aim: vec![],
@@ -373,7 +398,8 @@ impl Engine {
                     [0; 2]
                 };
                 Placed {
-                    device,
+                    ports: device.ports(),
+                    law: device.law(),
                     at,
                     ends: [ends(at), second],
                 }
@@ -453,7 +479,8 @@ impl Engine {
     fn allocate(&mut self, nu: usize) {
         let (k, f) = (self.nodes.len(), self.fixed.len());
         let linear = self.reactive.len() + nu;
-        let width = k + f + 1;
+        // Whole vectors, so that elimination has no odd ends.
+        let width = (k + f + 1).next_multiple_of(4);
         self.m.y = vec![0.; width * width];
         self.m.linear = vec![0.; (k + f) * linear];
         self.m.output = vec![0.; (self.reactive.len() + self.probes.len()) * (linear + k)];
@@ -491,6 +518,7 @@ impl Engine {
             return Err(BuildError::OperatingPoint);
         }
         self.accept();
+        self.v.copy_from_slice(&self.next);
         for k in 0..ns {
             let v = dot(self.output_row(k), &self.x);
             self.s[k] = if self.reactive[k].inductor {
@@ -508,13 +536,18 @@ impl Engine {
         // No charge moves at rest, which leaves h = 2q/dt.
         self.rate = 2. / self.dt;
         for (d, p) in self.devices.iter().zip(&self.points) {
-            for (k, h) in self.h[d.at..d.at + d.device.ports()].iter_mut().enumerate() {
+            for (k, h) in self.h[d.at..d.at + d.ports].iter_mut().enumerate() {
                 *h = self.rate * p.q[k];
             }
         }
         for b in &mut self.before {
             b.copy_from_slice(&self.v);
         }
+        self.s_euler.copy_from_slice(&self.s);
+        self.h_euler.copy_from_slice(&self.h);
+        self.u.fill(0.);
+        self.u[0] = 1.;
+        self.rest = RINGING;
         self.dirty = false;
         self.stats = Stats::default();
         Ok(())
@@ -661,17 +694,20 @@ impl Engine {
     fn evaluate(&mut self) {
         self.junctions.eval(&self.trial);
         let Junctions { e, depletion, .. } = &self.junctions;
+        let (rate, share) = (self.share * self.rate, self.share);
         for (d, point) in self.devices.iter().zip(&mut self.points) {
-            let ports = d.at..d.at + d.device.ports();
-            let v = &self.trial[ports.clone()];
-            let Response { mut i, mut g, q, c } =
-                d.device
-                    .respond(v, &e[ports.clone()], &depletion[ports.clone()]);
+            let at = d.at;
+            let Response { mut i, mut g, q, c } = if d.ports == 1 {
+                d.law.diode(e[at], depletion[at])
+            } else {
+                let depletion = [depletion[at], depletion[at + 1]];
+                d.law.bjt(self.trial[at + 1], [e[at], e[at + 1]], depletion)
+            };
             for (g, c) in g.iter_mut().zip(c) {
-                *g += self.share * self.rate * c;
+                *g += rate * c;
             }
-            for (p, (v, h)) in v.iter().zip(&self.h[ports]).enumerate() {
-                i[p] += (GMIN - SPLIT) * v + self.share * (self.rate * q[p] - h);
+            for p in 0..d.ports {
+                i[p] += (GMIN - SPLIT) * self.trial[at + p] + rate * q[p] - share * self.h[at + p];
                 g[p * 3] += GMIN - SPLIT;
             }
             *point = Point { i, g, q, c };
@@ -695,7 +731,7 @@ impl Engine {
             rhs[..k].copy_from_slice(&self.aim[..k]);
             let j = &mut self.jacobian[..];
             for (d, p) in self.devices.iter().zip(&self.points) {
-                let n = d.device.ports();
+                let n = d.ports;
                 for r in 0..n {
                     let [a, b] = d.ends[r];
                     let mut i = p.i[r];
@@ -723,7 +759,7 @@ impl Engine {
                 return false;
             }
             for d in &self.devices {
-                for p in 0..d.device.ports() {
+                for p in 0..d.ports {
                     let [a, b] = d.ends[p];
                     self.next[d.at + p] = self.volts[a] - self.volts[b];
                 }
@@ -812,7 +848,7 @@ impl Engine {
         let k = self.nodes.len();
         let width = self.volts.len();
         for d in &self.devices {
-            for p in 0..d.device.ports() {
+            for p in 0..d.ports {
                 let [a, b] = d.ends[p];
                 self.trial[d.at + p] = self.volts[a] - self.volts[b];
             }
@@ -824,7 +860,7 @@ impl Engine {
             self.start[r] = dot(&self.m.y[r * width..(r + 1) * width], &self.volts);
         }
         for (d, p) in self.devices.iter().zip(&self.points) {
-            for r in 0..d.device.ports() {
+            for r in 0..d.ports {
                 let [a, b] = d.ends[r];
                 // Fixed entries hold voltages, not balances.
                 if a < k {
@@ -846,7 +882,7 @@ impl Engine {
         self.settled.copy_from_slice(&self.volts);
         self.volts.fill(0.);
         for (d, p) in self.devices.iter().zip(&mut self.points) {
-            let n = d.device.ports();
+            let n = d.ports;
             for r in 0..n {
                 for c in 0..n {
                     let dv = self.next[d.at + c] - self.trial[d.at + c];
@@ -859,9 +895,6 @@ impl Engine {
             }
         }
         self.x[first..].copy_from_slice(&self.volts[..k]);
-        self.before.swap(0, 1);
-        std::mem::swap(&mut self.before[0], &mut self.v);
-        self.v.copy_from_slice(&self.next);
     }
 
     pub fn inputs(&self) -> usize {
@@ -899,7 +932,7 @@ impl Engine {
         self.step(input, output)
     }
 
-    /// The same code compiled with wider vectors. Results are identical.
+    /// The same code compiled with wider vectors.
     #[cfg(target_arch = "x86_64")]
     #[target_feature(enable = "avx2")]
     fn step_wide(&mut self, input: &[f64], output: &mut [f64]) -> Status {
@@ -916,41 +949,30 @@ impl Engine {
         }
         let (ns, nu) = (self.s.len(), self.sources.len());
         self.stats.samples += 1;
-        self.x[..ns].copy_from_slice(&self.s);
         self.x[ns] = 1.;
         for k in 0..nu - 1 {
             let x = input.get(k).copied().filter(|v| v.is_finite());
             self.x[ns + 1 + k] = x.unwrap_or(0.);
         }
-        self.targets();
-        // Start where the parabola through the last three samples points.
-        let [b, c] = &self.before;
-        for (((t, v), b), c) in self.trial.iter_mut().zip(&self.v).zip(b).zip(c) {
-            *t = 3. * (v - b) + c;
-        }
-        self.junctions.limit(&mut self.trial, &self.v);
-        let mut ok = self.newton();
-        if !ok {
-            self.stats.continued += 1;
-            ok = self.walk();
-        }
+        let ok = if self.ringing() {
+            self.stats.damped += 1;
+            self.halves()
+        } else {
+            self.rest = self.rest.saturating_sub(1);
+            // Start where the parabola through the last three samples points.
+            let [b, c, ..] = &self.before;
+            for (((t, v), b), c) in self.trial.iter_mut().zip(&self.v).zip(b).zip(c) {
+                *t = 3. * (v - b) + c;
+            }
+            self.junctions.limit(&mut self.trial, &self.v);
+            // Shorter steps are easier when a whole one has no solution in reach.
+            self.advance() || self.halves()
+        };
+        self.u.copy_from_slice(&self.x[ns..ns + nu]);
         if ok {
-            self.accept();
-            for (d, p) in self.devices.iter().zip(&self.points) {
-                for (h, q) in self.h[d.at..d.at + d.device.ports()].iter_mut().zip(p.q) {
-                    *h = 2. * self.rate * q - *h;
-                }
-            }
-            for k in 0..ns {
-                let v = dot(self.output_row(k), &self.x);
-                let r = &self.reactive[k];
-                let kick = 2. * self.conductance(r, false) * v;
-                self.s[k] = if r.inductor {
-                    self.s[k] - kick
-                } else {
-                    kick - self.s[k]
-                };
-            }
+            self.before.rotate_right(1);
+            std::mem::swap(&mut self.before[0], &mut self.v);
+            self.v.copy_from_slice(&self.next);
             for k in 0..self.held.len() {
                 self.held[k] = dot(self.output_row(ns + k), &self.x);
             }
@@ -961,5 +983,84 @@ impl Engine {
             *o = *h;
         }
         if ok { Status::Converged } else { Status::Held }
+    }
+
+    /// Whether some junction flips sign at every sample without fading. A real
+    /// edge also alternates briefly, but not at a steady size.
+    #[inline(always)]
+    fn ringing(&self) -> bool {
+        if self.rest > 0 {
+            return false;
+        }
+        let steady =
+            |a: f64, b: f64| a * b < 0. && a.abs() < STEADY * b.abs() && b.abs() < STEADY * a.abs();
+        let [b, c, d, e] = &self.before;
+        (0..self.v.len()).any(|k| {
+            let x = self.v[k] - 2. * b[k] + c[k];
+            let y = b[k] - 2. * c[k] + d[k];
+            let z = c[k] - 2. * d[k] + e[k];
+            x.abs() > RINGING_SIZE && steady(x, y) && steady(y, z)
+        })
+    }
+
+    /// The whole sample as two halves, with the sources halfway in between.
+    fn halves(&mut self) -> bool {
+        self.rest = RINGING;
+        let first = self.s.len();
+        for (x, u) in self.x[first..].iter_mut().zip(&mut self.u) {
+            let end = *x;
+            *x = 0.5 * (end + *u);
+            *u = end;
+        }
+        let half = self.euler();
+        let sources = first..first + self.u.len();
+        self.x[sources].copy_from_slice(&self.u);
+        half && self.euler()
+    }
+
+    /// Half a sample by backward Euler, from the last solution.
+    fn euler(&mut self) -> bool {
+        self.s.copy_from_slice(&self.s_euler);
+        self.h.copy_from_slice(&self.h_euler);
+        for d in &self.devices {
+            for p in 0..d.ports {
+                let [a, b] = d.ends[p];
+                self.trial[d.at + p] = self.settled[a] - self.settled[b];
+            }
+        }
+        self.advance()
+    }
+
+    /// Solve for the histories and the sources in `x`, starting from `trial`,
+    /// and update the histories. Changes nothing on failure.
+    #[inline(always)]
+    fn advance(&mut self) -> bool {
+        let ns = self.s.len();
+        self.x[..ns].copy_from_slice(&self.s);
+        self.targets();
+        if !self.newton() {
+            self.stats.continued += 1;
+            if !self.walk() {
+                return false;
+            }
+        }
+        self.accept();
+        for (d, p) in self.devices.iter().zip(&self.points) {
+            for k in 0..d.ports {
+                let (now, h) = (self.rate * p.q[k], &mut self.h[d.at + k]);
+                *h = 2. * now - *h;
+                self.h_euler[d.at + k] = now;
+            }
+        }
+        for k in 0..ns {
+            let r = &self.reactive[k];
+            let now = self.conductance(r, false) * dot(self.output_row(k), &self.x);
+            (self.s_euler[k], self.s[k]) = if r.inductor {
+                (self.s[k] - now, self.s[k] - 2. * now)
+            } else {
+                (now, 2. * now - self.s[k])
+            };
+        }
+        true
     }
 }

@@ -203,3 +203,25 @@ fn ideal_sources_on_junctions() {
     let want = 5. - 1. - 2. * drop - 1000. * current;
     assert!((floating - want).abs() < 1e-3, "{floating} {want}");
 }
+
+/// After clipping, stiff internal nodes must settle instead of flipping sign
+/// at every sample.
+#[test]
+fn clipping_leaves_no_ringing() {
+    let text = include_str!("../models/op-amp.net").replace(".probe out", ".probe b");
+    let mut e = engine(&text, 384_000.);
+    let mut out = [0.];
+    let mut past = [0.; 3];
+    let mut worst = 0f64;
+    for k in 0..38_400 {
+        let phase = k as f64 * 1000. / 384_000.;
+        e.process(&[20. * (std::f64::consts::TAU * phase).sin()], &mut out);
+        // On the plateaus, well after the edges.
+        if (0.2..0.3).contains(&phase.fract()) && k > 384 {
+            worst = worst.max((out[0] - 3. * past[0] + 3. * past[1] - past[2]).abs());
+        }
+        past = [out[0], past[0], past[1]];
+    }
+    assert!(e.stats().damped > 0);
+    assert!(worst < 1e-5, "{worst:e}");
+}
