@@ -1,0 +1,28 @@
+Two-transistor overdrive with drive and level pots
+Vcc vcc 0 DC 9
+Vin in 0 EXT audio
+Rs in s 10k
+C1 s b1 100n
+R1 c1 b1 470k
+R2 b1 0 100k
+Rc1 vcc c1 10k
+Re1 e1 0 390
+Q1 c1 b1 e1 QN
+C2 c1 d1 100n
+P1 d1 dw 0 100k drive
+C3 dw b2 100n
+R3 c2 b2 470k
+R4 b2 0 100k
+Rc2 vcc c2 10k
+Re2 e2 0 220
+Q2 c2 b2 e2 QN
+* Soft clipping pair, then level
+C4 c2 x 1u
+R5 x clip 2.2k
+D1 clip 0 DS
+D2 0 clip DS
+C5 clip 0 4.7n
+P2 clip out 0 100k level
+.model QN NPN(IS=10f BF=200 BR=4 VAF=80 CJE=10p CJC=4p TF=400p TR=50n)
+.model DS D(IS=2.5n N=1.75 CJO=4p TT=5n)
+.probe out

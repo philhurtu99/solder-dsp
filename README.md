@@ -7,12 +7,20 @@ allocating.
 
 Supported: R, L, C, pots, DC and audio sources, voltage-controlled voltage
 sources, diodes, NPN and PNP transistors with the forward Early effect,
-junction capacitance and transit time.
-See `src/netlist.rs` for the syntax and `src/engine.rs` for the method.
+junction capacitance and transit time. Not modelled yet: series resistances,
+high injection, op-amps with saturation, JFETs, tubes and transformers.
 
-Not modelled yet: series resistances, high
-injection, op-amp saturation, JFETs, tubes, transformers. No oversampling is
-built in, so run the engine at the rate you need.
+```rust
+let net = Netlist::parse(include_str!("../models/overdrive.net"))?;
+let mut fx = Processor::new(&net, 48_000., 4)?; // 4x oversampling
+fx.set_param(0, 0.8); // glides over 20 ms
+fx.process(&[input], &mut [output]); // volts, blocks of any length
+let samples = fx.latency(); // report to the host
+```
+
+`Processor` adds oversampling and pot smoothing to `Engine`, which runs one
+sample at a time. See `src/netlist.rs` for the syntax and `src/engine.rs` for
+the method.
 
 ```sh
 cargo test --release -- --nocapture
@@ -22,9 +30,11 @@ cargo run --release --example load
 ## Validation
 
 `tests/ngspice.rs` compares waveforms with ngspice 47 and requires a peak error
-below 0.1% at 768 kHz. Circuits with junction
-charge or hard clipping run at 3 MHz, and the clipped op-amp at 12 MHz. This checks that the equations are solved correctly. It
-says nothing about how closely a netlist matches real hardware.
+below 0.1% at 768 kHz. Circuits with junction charge or hard clipping run at
+3 MHz, and the clipped op-amp at 12 MHz. This checks that the equations are
+solved correctly. It says nothing about how closely a netlist matches real
+hardware. At audio rates the error is larger, mostly on fast clipping edges:
+the test prints it for 48 and 192 kHz.
 
 `tools/reference.py [path/to/ngspice]` regenerates the stored waveforms. The
 tests do not need ngspice.

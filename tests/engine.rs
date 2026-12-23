@@ -1,4 +1,4 @@
-use solder_dsp::{BuildError, Engine, Netlist, Status};
+use solder_dsp::{BuildError, Engine, Netlist, Processor, Status};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -43,6 +43,21 @@ fn processing_and_pot_moves_never_allocate() {
     }
     assert_eq!(COUNT.with(Cell::get), before);
     assert_eq!(e.stats().held, 0);
+}
+
+#[test]
+fn blocks_and_gliding_pots_never_allocate() {
+    let net = Netlist::parse(include_str!("../models/overdrive.net")).unwrap();
+    let mut p = Processor::new(&net, 48000., 8).unwrap();
+    let x: Vec<f32> = (0..64).map(|k| (k as f32 * 0.1).sin()).collect();
+    let mut y = [0f32; 64];
+    let before = COUNT.with(Cell::get);
+    for k in 0..100 {
+        p.set_param(k % 2, (k % 7) as f64 / 6.);
+        p.process(&[&x], &mut [&mut y]);
+    }
+    assert_eq!(COUNT.with(Cell::get), before);
+    assert_eq!(p.stats().held, 0);
 }
 
 #[test]
@@ -112,6 +127,7 @@ fn survives_abuse() {
             ("pair", include_str!("../models/diff-pair.net")),
             ("mirror", include_str!("../models/diff-pair-mirror.net")),
             ("op-amp", include_str!("../models/op-amp.net")),
+            ("overdrive", include_str!("../models/overdrive.net")),
             ("storage", include_str!("../models/diode-storage.net")),
             (
                 "npn charge",

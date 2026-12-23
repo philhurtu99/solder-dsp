@@ -8,6 +8,9 @@ mod engine;
 mod linalg;
 mod math;
 mod netlist;
+mod oversample;
+mod processor;
 
 pub use engine::{BuildError, Engine, Stats, Status};
 pub use netlist::{BjtModel, Depletion, DiodeModel, Element, Kind, Netlist, ParseError};
+pub use processor::Processor;

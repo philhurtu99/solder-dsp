@@ -59,6 +59,8 @@ pub struct Stats {
 #[derive(Clone, Debug, PartialEq)]
 pub enum BuildError {
     SampleRate,
+    /// The factor is not 1, 2, 4 or 8.
+    Oversampling,
     /// No unique solution: a floating node or a loop of ideal sources.
     Singular,
     OperatingPoint,
@@ -68,6 +70,7 @@ impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::SampleRate => "sample rate must be positive",
+            Self::Oversampling => "oversampling must be 1, 2, 4 or 8",
             Self::Singular => "no unique solution: check for floating nodes or source loops",
             Self::OperatingPoint => "no DC operating point found",
         })
