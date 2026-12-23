@@ -470,20 +470,31 @@ impl Engine {
         false
     }
 
-    /// Fallback: move from the last solution to the new target in steps that
-    /// shrink when Newton fails. The number of attempts bounds the cost.
+    /// Fallback: approach the target gradually from the last solution, then
+    /// from all junctions at zero. The path from one start can fold back
+    /// before it gets there, which no step size can cross.
     fn walk(&mut self) -> bool {
-        const ATTEMPTS: usize = 64;
+        self.trial.copy_from_slice(&self.v);
+        if self.approach() {
+            return true;
+        }
+        self.trial.fill(0.);
+        self.approach()
+    }
+
+    /// Move from `trial` to the target in steps that shrink when Newton fails.
+    /// The number of attempts bounds the cost.
+    fn approach(&mut self) -> bool {
+        const ATTEMPTS: usize = 24;
         let np = self.v.len();
         let columns = self.x.len();
-        self.trial.copy_from_slice(&self.v);
+        self.reached.copy_from_slice(&self.trial);
         self.evaluate();
-        // The target for which the current v is exact, even after a pot move.
+        // The target for which this start is exact, even after a pot move.
         for r in 0..np {
             let k = &self.m.t[(r + 1) * columns - np..(r + 1) * columns];
-            self.x[columns - np + r] = self.v[r] - dot(k, &self.i);
+            self.x[columns - np + r] = self.trial[r] - dot(k, &self.i);
         }
-        self.reached.copy_from_slice(&self.v);
         let (mut at, mut step) = (0f64, 0.125f64);
         for _ in 0..ATTEMPTS {
             let to = (at + step).min(1.);

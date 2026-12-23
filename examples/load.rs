@@ -30,8 +30,9 @@ fn main() {
             include_str!("../models/diff-pair-mirror-charge.net"),
             1.,
         ),
+        ("op-amp", include_str!("../models/op-amp.net"), 10.),
     ] {
-        const N: usize = 2_000_000;
+        const N: usize = 400_000;
         let rate = 384_000.;
         let mut e = Engine::new(&Netlist::parse(text).unwrap(), rate).unwrap();
         let x: Vec<f64> = (0..384)

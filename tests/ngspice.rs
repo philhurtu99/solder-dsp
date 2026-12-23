@@ -37,7 +37,7 @@ fn error(model: &str, peak: f64, hertz: f64, oversample: usize) -> f64 {
 fn matches_ngspice() {
     let mut failed = false;
     // The last field is the oversampling at which the 0.1% limit applies. The
-    // clipped mirror slews in about 3 µs, so it needs a finer step.
+    // clipped circuits have edges of a few µs or less and need finer steps.
     for (model, peak, hertz, fine) in [
         ("rc", 1., 1000., 16),
         ("rlc", 1., 2000., 16),
@@ -54,6 +54,9 @@ fn matches_ngspice() {
         ("common-emitter-charge", 0.5, 5000., 64),
         ("diff-pair-mirror-charge", 0.001, 20000., 64),
         ("diff-pair-mirror-charge", 1., 5000., 64),
+        ("op-amp", 1., 1000., 64),
+        ("op-amp", 10., 1000., 64),
+        ("op-amp", 14.5, 10000., 256),
     ] {
         let e: Vec<f64> = [1, 4, fine].map(|o| error(model, peak, hertz, o)).into();
         println!(

@@ -1,0 +1,36 @@
+Textbook discrete op-amp, unity-gain inverter into 600 ohms
+Vcc vcc 0 DC 15
+Vee vee 0 DC -15
+Vin in 0 EXT audio
+Ri in inn 10k
+Rf out inn 10k
+Rp inp 0 5.1k
+* Current sources, about 1 mA and 5 mA
+Rs1 r1 0 15k
+Q1 r1 r1 vcc QP
+Q2 t r1 vcc QP
+Rs2 r2 0 3k
+Q3 r2 r2 vcc QP
+Q4 top r2 vcc QP
+* Input pair and mirror
+Q5 a inn t QP
+Q6 b inp t QP
+Q7 a a vee QN
+Q8 b a vee QN
+* Gain stage with Miller compensation
+Q9 bot b vee QN
+Cc b bot 220p
+* Class AB output
+D1 top mid DB
+D2 mid bot DB
+Q10 vcc top e10 ON
+Q11 vee bot e11 OP
+R1 e10 out 10
+R2 out e11 10
+RL out 0 600
+.model QN NPN(IS=10f BF=200 BR=4 VAF=80 CJE=10p CJC=4p TF=400p TR=50n)
+.model QP PNP(IS=5f BF=200 BR=4 VAF=60 CJE=10p CJC=5p TF=700p TR=50n)
+.model ON NPN(IS=100f BF=120 BR=4 VAF=100 CJE=60p CJC=15p TF=1n TR=100n)
+.model OP PNP(IS=100f BF=100 BR=4 VAF=60 CJE=70p CJC=20p TF=1.5n TR=100n)
+.model DB D(IS=100f N=1 CJO=10p TT=10n)
+.probe out

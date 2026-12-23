@@ -111,6 +111,7 @@ fn survives_abuse() {
             ("pnp", include_str!("../models/common-emitter-pnp.net")),
             ("pair", include_str!("../models/diff-pair.net")),
             ("mirror", include_str!("../models/diff-pair-mirror.net")),
+            ("op-amp", include_str!("../models/op-amp.net")),
             ("storage", include_str!("../models/diode-storage.net")),
             (
                 "npn charge",

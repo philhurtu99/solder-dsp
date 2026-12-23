@@ -27,6 +27,9 @@ CASES = [  # model, peak volts, hertz
     ("common-emitter-charge", 0.5, 5000),
     ("diff-pair-mirror-charge", 0.001, 20000),
     ("diff-pair-mirror-charge", 1.0, 5000),
+    ("op-amp", 1.0, 1000),
+    ("op-amp", 10.0, 1000),
+    ("op-amp", 14.5, 10000),
 ]
 RATE, SAMPLES = 48000, 480
 

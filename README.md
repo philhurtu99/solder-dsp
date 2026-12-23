@@ -22,8 +22,8 @@ cargo run --release --example load
 ## Validation
 
 `tests/ngspice.rs` compares waveforms with ngspice 47 and requires a peak error
-below 0.1% at 768 kHz, or 3 MHz for the clipped
-mirror-loaded pair and the circuits with junction charge. This checks that the equations are solved correctly. It
+below 0.1% at 768 kHz. Circuits with junction
+charge or hard clipping run at 3 MHz, and the clipped op-amp at 12 MHz. This checks that the equations are solved correctly. It
 says nothing about how closely a netlist matches real hardware.
 
 `tools/reference.py [path/to/ngspice]` regenerates the stored waveforms. The
@@ -31,8 +31,7 @@ tests do not need ngspice.
 
 ## Provenance
 
-- ngspice is a development tool only. None of its code or binaries is included,
-  linked or distributed. Its license is Modified BSD, with some files under
-  other licenses.
-- Device parameters in `models/` are generic round values, not taken from a
-  manufacturer's library. Check the terms before adding vendor SPICE models.
+The engine is an original implementation of textbook nodal analysis with a
+reduced nonlinear system. Circuits in `models/` are standard textbook stages
+with generic round device values. ngspice is only used to check results. It is
+neither included nor linked.
