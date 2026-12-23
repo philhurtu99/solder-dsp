@@ -323,3 +323,29 @@ fn stereo_channels_are_independent() {
         }
     }
 }
+
+/// A mono signal needs only one channel until the two differ.
+#[test]
+fn a_second_channel_can_take_over_from_the_first() {
+    let net = Netlist::parse(LAGGING).unwrap();
+    let mut late = Stereo::new(&net, 96_000.).unwrap();
+    let mut both = late.clone();
+    for k in 0..4000 {
+        let x = [(k as f64 * 0.05).sin() * 3.];
+        let y = [if k < 2000 { x[0] } else { -0.5 * x[0] }];
+        let (mut a, mut b) = ([[0.; 2]; 2], [[0.; 2]; 2]);
+        let [l, r] = &mut a;
+        both.process([&x, &y], [l, r]);
+        if k == 2000 {
+            late.split();
+        }
+        let [l, r] = &mut b;
+        if k < 2000 {
+            late.process_one(0, &x, l);
+            *r = *l;
+        } else {
+            late.process([&x, &y], [l, r]);
+        }
+        assert_eq!(a, b, "{k}");
+    }
+}

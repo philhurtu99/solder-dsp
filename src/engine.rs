@@ -108,12 +108,14 @@ impl std::error::Error for BuildError {}
 /// Conductance between two unknowns; `None` is ground.
 type Pair = [Option<usize>; 2];
 
+#[derive(Clone)]
 struct Reactive {
     pair: Pair,
     value: f64,
     inductor: bool,
 }
 
+#[derive(Clone)]
 struct Pot {
     top: Pair,
     bottom: Pair,
@@ -121,7 +123,7 @@ struct Pot {
     param: usize,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Matrices {
     /// Fixed stamps, the full system and its inverse.
     base: Vec<f64>,
@@ -156,6 +158,7 @@ struct Placed {
     slots: [[u16; 4]; 4],
 }
 
+#[derive(Clone)]
 pub struct Engine {
     unknowns: usize,
     dt: f64,
@@ -799,6 +802,28 @@ impl Engine {
         self.dirty = false;
         self.stats = Stats::default();
         Ok(())
+    }
+
+    /// Take over the signal state of an engine for the same circuit, whose pots
+    /// were set alike.
+    fn follow(&mut self, from: &Self) {
+        for (to, from) in [
+            (&mut self.s, &from.s),
+            (&mut self.s_euler, &from.s_euler),
+            (&mut self.u, &from.u),
+            (&mut self.v, &from.v),
+            (&mut self.h, &from.h),
+            (&mut self.h_euler, &from.h_euler),
+            (&mut self.held, &from.held),
+            (&mut self.settled, &from.settled),
+        ] {
+            to.copy_from_slice(from);
+        }
+        for (to, from) in self.before.iter_mut().zip(&from.before) {
+            to.copy_from_slice(from);
+        }
+        self.cores.copy_from_slice(&from.cores);
+        self.rest = from.rest;
     }
 
     /// An inductor is a 1 µΩ short at DC.

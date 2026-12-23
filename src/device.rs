@@ -26,7 +26,7 @@ pub struct Response<T> {
 
 /// The part every junction shares, the exponential law and the depletion
 /// charge, laid out to be evaluated four ports at a time.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Junctions {
     channels: usize,
     ports: Vec<Port>,

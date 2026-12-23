@@ -6,6 +6,7 @@ use super::*;
 use crate::lane::{Two, flat, flat_mut};
 use crate::sparse::Outcome;
 
+#[derive(Clone)]
 pub struct Stereo {
     channels: [Engine; 2],
     junctions: Junctions,
@@ -93,6 +94,12 @@ impl Stereo {
 
     pub fn stats(&self) -> [Stats; 2] {
         [self.channels[0].stats, self.channels[1].stats]
+    }
+
+    /// Make the second channel continue as the first one is, without allocating.
+    pub fn split(&mut self) {
+        let [first, second] = &mut self.channels;
+        second.follow(first);
     }
 
     /// Advance one channel and leave the other where it is.

@@ -22,7 +22,7 @@ pub enum Outcome {
     Stuck(usize),
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Sparse {
     n: usize,
     width: usize,

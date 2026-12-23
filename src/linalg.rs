@@ -107,7 +107,7 @@ pub fn dot(a: &[f64], b: &[f64]) -> f64 {
 }
 
 /// A matrix laid out to multiply a vector four rows at a time.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Blocks {
     columns: usize,
     /// For each group of four rows, its columns one after the other.
