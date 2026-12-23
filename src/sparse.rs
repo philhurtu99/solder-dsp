@@ -3,6 +3,11 @@
 use crate::lane::Num;
 use crate::linalg::solve_vector;
 
+/// Size below which an entry of a row is only rounding.
+pub fn noise(row: &[f64]) -> f64 {
+    1e-12 * row.iter().fold(0., |m: f64, x| m.max(x.abs()))
+}
+
 /// Largest multiplier accepted before giving up on the prepared order.
 const GROWTH: f64 = 1e4;
 const NONE: u16 = u16::MAX;
@@ -130,7 +135,7 @@ impl Sparse {
         let mut fits = true;
         let rows = full.chunks_exact_mut(self.width);
         for (row, slots) in rows.zip(self.slots.chunks_exact(self.width)) {
-            let noise = 1e-12 * row.iter().fold(0., |m: f64, x| m.max(x.abs()));
+            let noise = noise(row);
             for (x, &s) in row.iter_mut().zip(slots) {
                 if s == NONE {
                     fits &= x.abs() <= noise;

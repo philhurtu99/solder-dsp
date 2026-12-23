@@ -349,3 +349,42 @@ fn a_second_channel_can_take_over_from_the_first() {
         assert_eq!(a, b, "{k}");
     }
 }
+
+/// Every position of every pot must take effect, whatever the entries of the
+/// system that vanish at the position the engine was built at.
+#[test]
+fn pots_reach_their_whole_range_from_any_start() {
+    let text = "far
+Vin in 0 EXT x
+R1 in a 1k
+D1 a 0 D
+P1 a b b 1G one
+P2 b c c 1G two
+D2 c 0 D
+R2 c out 1k
+C1 out 0 1n
+.model D D(IS=1n N=1.8)
+.probe out";
+    let net = Netlist::parse(text).unwrap();
+    let settle = |e: &mut Engine| {
+        let mut out = [0.];
+        for _ in 0..20_000 {
+            e.process(&[0.4], &mut out);
+        }
+        out[0]
+    };
+    for (one, two) in [(0., 0.), (1., 0.), (0., 1.), (1., 1.), (0.9999, 0.9999)] {
+        let mut moved = Engine::new(&net, 48_000.).unwrap();
+        moved.set_param(0, one);
+        moved.set_param(1, two);
+        let mut ready = Engine::new(&net, 48_000.).unwrap();
+        ready.set_param(0, one);
+        ready.set_param(1, two);
+        ready.reset().unwrap();
+        let (a, b) = (settle(&mut moved), settle(&mut ready));
+        assert!((a - b).abs() < 1e-6, "{one} {two}: {a} {b}");
+        if (one, two) == (1., 1.) {
+            assert!(a > 0.2, "{a}");
+        }
+    }
+}

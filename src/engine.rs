@@ -29,7 +29,7 @@ use crate::device::{Device, Junctions, Law, Response};
 use crate::lane::Num;
 use crate::linalg::{Blocks, dot, solve};
 use crate::netlist::{Kind, Netlist};
-use crate::sparse::Sparse;
+use crate::sparse::{self, Sparse};
 use std::fmt;
 
 mod stereo;
@@ -612,14 +612,34 @@ impl Engine {
     fn pack(&mut self) -> bool {
         let (k, width) = (self.nodes.len(), self.volts.len());
         let mut used = vec![false; k * width];
-        for dc in [true, false] {
-            if !self.build(dc) {
-                return false;
-            }
-            for (u, y) in used.iter_mut().zip(&self.m.y) {
-                *u |= *y != 0.;
+        // Some connections only show at one end of a pot.
+        let now = self.params.clone();
+        let mut settings = vec![now.clone(), vec![0.; now.len()], vec![1.; now.len()]];
+        for k in 0..now.len() {
+            for end in [0., 1.] {
+                settings.push(now.clone());
+                settings.last_mut().unwrap()[k] = end;
             }
         }
+        for (n, params) in settings.into_iter().enumerate() {
+            self.params = params;
+            for dc in [true, false] {
+                if !self.build(dc) {
+                    if n == 0 {
+                        return false;
+                    }
+                    continue;
+                }
+                let rows = self.m.y.chunks_exact(width);
+                for (used, row) in used.chunks_exact_mut(width).zip(rows) {
+                    let noise = sparse::noise(row);
+                    for (u, y) in used.iter_mut().zip(row) {
+                        *u |= y.abs() > noise;
+                    }
+                }
+            }
+        }
+        self.params = now;
         for d in &self.devices {
             let ends = || d.ends[..d.ports].iter().flatten();
             for &r in ends().filter(|&&r| r < k) {
