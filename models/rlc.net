@@ -1,0 +1,7 @@
+Damped RLC resonance
+Vin in 0 EXT audio
+R1 in a 470
+L1 a out 100m
+C1 out 0 47n
+R2 out 0 10k
+.probe out

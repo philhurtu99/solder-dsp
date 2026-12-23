@@ -1,0 +1,125 @@
+use solder_dsp::{BuildError, Engine, Netlist, Status};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
+struct Counting;
+thread_local!(static COUNT: Cell<usize> = const { Cell::new(0) });
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        COUNT.with(|c| c.set(c.get() + 1));
+        unsafe { System.alloc(l) }
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        COUNT.with(|c| c.set(c.get() + 1));
+        unsafe { System.dealloc(p, l) }
+    }
+}
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+fn engine(text: &str, rate: f64) -> Engine {
+    Engine::new(&Netlist::parse(text).unwrap(), rate).unwrap()
+}
+
+const DRIVE: &str = "drive
+Vin in 0 EXT audio
+P1 in w 0 100k drive
+R1 w out 1k
+C1 out 0 10n
+D1 out 0 D
+D2 0 out D
+.model D D(IS=2.5n N=1.75)
+.probe out
+.probe w";
+
+#[test]
+fn processing_and_pot_moves_never_allocate() {
+    let mut e = engine(DRIVE, 48000.);
+    let mut out = [0.; 2];
+    let before = COUNT.with(Cell::get);
+    for k in 0..2000 {
+        e.set_param(0, k as f64 / 2000.);
+        e.process(&[(k as f64 * 0.1).sin() * 5.], &mut out);
+    }
+    assert_eq!(COUNT.with(Cell::get), before);
+    assert_eq!(e.stats().held, 0);
+}
+
+#[test]
+fn pot_divides() {
+    let mut e = engine("pot\nV1 a 0 10\nP1 a w 0 10k p\n.probe w", 48000.);
+    let mut out = [0.];
+    for (x, want) in [(0.5, 5.), (0.25, 2.5), (1., 9.999)] {
+        e.set_param(0, x);
+        e.process(&[], &mut out);
+        assert!((out[0] - want).abs() < 1e-9, "{x}: {}", out[0]);
+    }
+}
+
+#[test]
+fn bias_point_is_stationary() {
+    let text = include_str!("../models/common-emitter.net").replace(".probe out", ".probe c");
+    let mut e = engine(&text, 48000.);
+    let mut out = [0.];
+    e.process(&[0.], &mut out);
+    let first = out[0];
+    assert!((1. ..8.).contains(&first), "{first}");
+    for _ in 0..48000 {
+        e.process(&[0.], &mut out);
+    }
+    assert!(
+        (out[0] - first).abs() < 1e-6,
+        "{first} drifted to {}",
+        out[0]
+    );
+}
+
+#[test]
+fn survives_abuse() {
+    for (name, text) in [
+        ("diode", include_str!("../models/diode-clipper.net")),
+        ("npn", include_str!("../models/common-emitter.net")),
+        ("pnp", include_str!("../models/common-emitter-pnp.net")),
+    ] {
+        let mut e = engine(text, 48000.);
+        let mut out = [0.];
+        let mut seed = 1u32;
+        for k in 0..100_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let noise = f64::from(seed) / f64::from(u32::MAX) * 2. - 1.;
+            let x = match k % 1000 {
+                0 => f64::NAN,
+                1 => f64::INFINITY,
+                2 => 1000.,
+                3 => -1000.,
+                _ => noise * 100.,
+            };
+            e.process(&[x], &mut out);
+            assert!(out[0].is_finite());
+        }
+        let s = e.stats();
+        println!("{name}: {s:?}");
+        assert_eq!(s.held, 0, "{name}");
+        // And it returns to work afterwards.
+        for _ in 0..48000 {
+            assert_eq!(e.process(&[0.], &mut out), Status::Converged);
+        }
+    }
+}
+
+#[test]
+fn rejects_circuits_without_a_solution() {
+    let build = |t: &str| Engine::new(&Netlist::parse(t).unwrap(), 48000.).err();
+    assert_eq!(
+        build("loop\nV1 a 0 1\nV2 a 0 2"),
+        Some(BuildError::Singular)
+    );
+    assert_eq!(
+        build("float\nR1 a b 1k\n.probe a"),
+        Some(BuildError::Singular)
+    );
+    let ok = Netlist::parse("ok\nR1 a 0 1k").unwrap();
+    assert_eq!(Engine::new(&ok, 0.).err(), Some(BuildError::SampleRate));
+}

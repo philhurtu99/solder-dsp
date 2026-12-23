@@ -1,0 +1,8 @@
+Antiparallel diode clipper
+Vin in 0 EXT audio
+R1 in out 2.2k
+C1 out 0 10n
+D1 out 0 DSI
+D2 0 out DSI
+.model DSI D(IS=2.5n N=1.75)
+.probe out

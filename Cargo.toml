@@ -1,0 +1,11 @@
+[package]
+name = "solder-dsp"
+version = "0.1.0"
+edition = "2024"
+description = "Real-time analog circuit engine for audio plugins"
+publish = false
+
+[dependencies]
+
+[profile.release]
+debug = 1
