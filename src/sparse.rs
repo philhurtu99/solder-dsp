@@ -1,9 +1,10 @@
 //! Elimination for a matrix whose zeros are known in advance. Only the entries
 //! that can be nonzero are stored, and the operations are listed once.
+use crate::lane::Num;
 use crate::linalg::solve_vector;
 
 /// Largest multiplier accepted before giving up on the prepared order.
-const GROWTH: f64 = 1e3;
+const GROWTH: f64 = 1e4;
 const NONE: u16 = u16::MAX;
 
 /// Eliminate one entry: `row -= entry / pivot * pivot_row`.
@@ -13,6 +14,12 @@ struct Entry {
     row: u16,
     /// Updates that belong to it.
     updates: u16,
+}
+
+pub enum Outcome {
+    Solved,
+    /// The pivot of this column is too small to go on in the prepared order.
+    Stuck(usize),
 }
 
 #[derive(Default)]
@@ -141,46 +148,51 @@ impl Sparse {
     /// is overwritten.
     #[inline(always)]
     pub fn solve(&mut self, a: &mut [f64], x: &mut [f64], fused: bool) -> bool {
+        match self.run(a, x, fused) {
+            Outcome::Solved => true,
+            Outcome::Stuck(c) => self.finish(a, &mut x[..self.n], c),
+        }
+    }
+
+    /// The same without row exchanges, for one channel or two.
+    #[inline(always)]
+    pub fn run<T: Num>(&self, a: &mut [T], x: &mut [T], fused: bool) -> Outcome {
         #[cfg(target_arch = "x86_64")]
         if fused {
             // SAFETY: the caller checked for FMA.
-            return unsafe { self.solve_fused(a, x) };
+            return unsafe { T::eliminate(self, a, x) };
         }
         let _ = fused;
         self.eliminate(a, x, |s, f, y| s - f * y)
     }
 
-    #[cfg(target_arch = "x86_64")]
-    #[target_feature(enable = "avx2,fma")]
-    fn solve_fused(&mut self, a: &mut [f64], x: &mut [f64]) -> bool {
-        self.eliminate(a, x, |s, f, y| f.mul_add(-y, s))
-    }
-
     /// `less(s, f, y)` is `s - f y`.
     #[inline(always)]
-    fn eliminate(
-        &mut self,
-        a: &mut [f64],
-        x: &mut [f64],
-        less: impl Fn(f64, f64, f64) -> f64,
-    ) -> bool {
+    pub fn eliminate<T: Num>(
+        &self,
+        a: &mut [T],
+        x: &mut [T],
+        less: impl Fn(T, T, T) -> T,
+    ) -> Outcome {
         for &[at, r, c] in &self.known {
             x[usize::from(r)] -= a[usize::from(at)] * x[usize::from(c)];
         }
         let x = &mut x[..self.n];
         let (mut entries, mut updates) = (&self.entries[..], &self.updates[..]);
         for (c, &(diagonal, below)) in self.pivots.iter().enumerate() {
-            let inverse = 1. / a[usize::from(diagonal)];
+            let inverse = a[usize::from(diagonal)].inverse();
             let (now, rest) = entries.split_at(usize::from(below));
             entries = rest;
             // Checked before anything changes in this column, so that the full
             // elimination can take over from here.
-            let mut largest = 0f64;
+            let mut fine = inverse.abs().within(T::all(f64::MAX));
             for e in now {
-                largest = largest.max((a[usize::from(e.at)] * inverse).abs());
+                fine &= (a[usize::from(e.at)] * inverse)
+                    .abs()
+                    .within(T::all(GROWTH));
             }
-            if !(largest < GROWTH && inverse.is_finite()) {
-                return self.finish(a, x, c);
+            if fine != T::EVERY {
+                return Outcome::Stuck(c);
             }
             for e in now {
                 let f = a[usize::from(e.at)] * inverse;
@@ -206,7 +218,7 @@ impl Sparse {
             }
             x[r] = s * a[usize::from(self.pivots[r].0)];
         }
-        true
+        Outcome::Solved
     }
 
     /// Go on from column `from` with row exchanges, which the prepared list

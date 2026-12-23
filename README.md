@@ -50,7 +50,9 @@ tests do not need ngspice.
 - Load depends on the circuit and on how hard it is driven. On one core of a
   Core Ultra 7 265KF at 48 kHz with 8x oversampling, the two-transistor
   overdrive takes about 10% and the eleven-transistor op-amp 20%, or 25% when
-  clipping. `examples/load.rs` measures it.
+  clipping. `examples/load.rs` measures it. `Stereo` solves two
+  channels side by side, with the same result as two engines for about 30%
+  less when both carry similar signals.
 - If a sample has no solution within reach, the engine holds its last output
   and counts it in `Stats::held`. The stress test, ±100 V noise with ±1000 V
   spikes, has none. A longer run found 5 in 1.8 million samples, all in the

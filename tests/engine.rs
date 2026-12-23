@@ -1,4 +1,4 @@
-use solder_dsp::{BuildError, Engine, Netlist, Processor, Status};
+use solder_dsp::{BuildError, Engine, Netlist, Processor, Status, Stereo};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
@@ -268,4 +268,58 @@ fn clipping_leaves_no_ringing() {
     }
     assert!(e.stats().damped > 0);
     assert!(worst < 1e-5, "{worst:e}");
+}
+
+/// Solving two channels side by side must be the same as solving each alone,
+/// whatever the other one does.
+#[test]
+fn stereo_channels_are_independent() {
+    for (name, text) in [
+        ("op-amp", include_str!("../models/op-amp.net")),
+        ("drive", DRIVE),
+        ("driven", DRIVEN),
+        ("lagging", LAGGING),
+    ] {
+        let net = Netlist::parse(text).unwrap();
+        let rate = 192_000.;
+        let mut stereo = Stereo::new(&net, rate).unwrap();
+        let mut alone = [0, 1].map(|_| Engine::new(&net, rate).unwrap());
+        let (mut seed, mut worst) = (7u32, 0f64);
+        for k in 0..60_000 {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            let noise = f64::from(seed) / f64::from(u32::MAX) - 0.5;
+            let t = std::f64::consts::TAU * k as f64 / rate;
+            // The right channel is silent, then quiet, then violent.
+            let right = [0., 1e-3 * noise, 40. * noise][k / 20_000];
+            let x = [(t * 700.).sin() * 4., right];
+            if name == "drive" && k % 5000 == 0 {
+                let p = (k / 5000) as f64 / 12.;
+                stereo.set_param(0, p);
+                alone.iter_mut().for_each(|e| e.set_param(0, p));
+            }
+            let (mut a, mut b) = ([[0.; 2]; 2], [[0.; 2]; 2]);
+            for c in 0..2 {
+                alone[c].process(&x[c..=c], &mut a[c]);
+            }
+            let [l, r] = &mut b;
+            let before = COUNT.with(Cell::get);
+            if k % 7000 < 50 {
+                stereo.process_one(0, &x[..1], l);
+                stereo.process_one(1, &x[1..], r);
+            } else {
+                stereo.process([&x[..1], &x[1..]], [l, r]);
+            }
+            assert_eq!(COUNT.with(Cell::get), before);
+            for c in 0..2 {
+                worst = worst.max((a[c][0] - b[c][0]).abs());
+            }
+        }
+        println!("{name}: largest difference {worst:.1e} V");
+        assert!(worst < 2e-3, "{name}: {worst}");
+        for (s, e) in stereo.stats().iter().zip(&alone) {
+            assert!(s.held <= e.stats().held, "{name}");
+        }
+    }
 }

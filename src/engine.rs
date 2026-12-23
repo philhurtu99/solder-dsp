@@ -26,10 +26,14 @@
 //! moves.
 use crate::core::Core;
 use crate::device::{Device, Junctions, Law, Response};
+use crate::lane::Num;
 use crate::linalg::{Blocks, dot, solve};
 use crate::netlist::{Kind, Netlist};
 use crate::sparse::Sparse;
 use std::fmt;
+
+mod stereo;
+pub use stereo::Stereo;
 
 /// Shunts every junction, as SPICE does.
 const GMIN: f64 = 1e-12;
@@ -152,15 +156,6 @@ struct Placed {
     slots: [[u16; 4]; 4],
 }
 
-/// Linearization of a device at `trial`.
-#[derive(Clone, Copy, Default)]
-struct Point {
-    i: [f64; 2],
-    g: [f64; 4],
-    q: [f64; 2],
-    c: [f64; 4],
-}
-
 pub struct Engine {
     unknowns: usize,
     dt: f64,
@@ -225,7 +220,8 @@ pub struct Engine {
     next: Vec<f64>,
     /// Last solution found along the way to the target.
     reached: Vec<f64>,
-    points: Vec<Point>,
+    /// Linearization of each device at `trial`.
+    points: Vec<Response<f64>>,
     jacobian: Vec<f64>,
     /// Space for inverting the junction block.
     scratch: Vec<f64>,
@@ -243,6 +239,149 @@ fn stamp(a: &mut [f64], n: usize, [p, q]: Pair, g: f64) {
     if let (Some(p), Some(q)) = (p, q) {
         a[p * n + q] -= g;
         a[q * n + p] -= g;
+    }
+}
+
+/// Linearize junction devices at `trial`, less the SPLIT already in Y, from
+/// the terms already in `junctions`.
+#[inline(always)]
+fn linearize<T: Num>(
+    devices: &[Placed],
+    junctions: &Junctions,
+    trial: &[T],
+    h: &[T],
+    rate: f64,
+    share: f64,
+    points: &mut [Response<T>],
+) {
+    let port = |x: &[Vec<f64>; 2], p: usize| [T::load(&x[0], p), T::load(&x[1], p)];
+    let Junctions { e, depletion, .. } = junctions;
+    for (d, point) in devices.iter().zip(points) {
+        let at = d.at;
+        let mut p = if d.ports == 1 {
+            d.law.diode(port(e, at), port(depletion, at))
+        } else {
+            let charge = [port(depletion, at), port(depletion, at + 1)];
+            let e = [port(e, at), port(e, at + 1)];
+            d.law.bjt(trial[at + 1], e, charge)
+        };
+        for (g, c) in p.g.iter_mut().zip(p.c) {
+            *g += c * rate;
+        }
+        for k in 0..d.ports {
+            p.i[k] += trial[at + k] * (GMIN - SPLIT) + p.q[k] * rate - h[at + k] * share;
+            p.g[k * 3] += T::all(GMIN - SPLIT);
+        }
+        *point = p;
+    }
+}
+
+/// A core as a device. The charge fields hold its flux.
+#[inline(always)]
+fn winding<T: Num>(v: T, flux: T, per_volt: f64, i: T, g: T) -> Response<T> {
+    let no = T::default();
+    Response {
+        i: [i - v * SPLIT, no],
+        g: [g - T::all(SPLIT), no, no, no],
+        q: [flux, no],
+        c: [T::all(per_volt), no, no, no],
+    }
+}
+
+/// Add the devices to the jacobian and to the right side.
+#[inline(always)]
+fn assemble<T: Num>(
+    devices: &[Placed],
+    points: &[Response<T>],
+    trial: &[T],
+    j: &mut [T],
+    rhs: &mut [T],
+) {
+    for (d, p) in devices.iter().zip(points) {
+        for r in 0..d.ports {
+            let [a, b] = d.ends[r];
+            let mut i = p.i[r];
+            for c in 0..d.ports {
+                let g = p.g[r * 2 + c];
+                i -= g * trial[d.at + c];
+                let [ae, bf, af, be] = d.slots[r * 2 + c].map(usize::from);
+                j[ae] += g;
+                j[bf] += g;
+                j[af] -= g;
+                j[be] -= g;
+            }
+            rhs[a] -= i;
+            rhs[b] += i;
+        }
+    }
+}
+
+#[inline(always)]
+fn across_ports<T: Num>(devices: &[Placed], volts: &[T], out: &mut [T]) {
+    for d in devices {
+        for p in 0..d.ports {
+            let [a, b] = d.ends[p];
+            out[d.at + p] = volts[a] - volts[b];
+        }
+    }
+}
+
+/// Which lanes have converged: those whose last step is small at every port, or
+/// carries too little current to matter. Parts of a circuit behind junctions
+/// that are off have no definite voltage.
+#[inline(always)]
+fn at_rest<T: Num>(
+    devices: &[Placed],
+    points: &[Response<T>],
+    next: &[T],
+    trial: &[T],
+    tolerance: f64,
+) -> u8 {
+    let small = |a: T, b: T| (a - b).abs().within((T::all(1.) + a.abs()) * tolerance);
+    let mut done = T::EVERY;
+    for (&a, &b) in next.iter().zip(trial) {
+        done &= small(a, b);
+    }
+    if done == T::EVERY {
+        return done;
+    }
+    let mut done = T::EVERY;
+    for (d, p) in devices.iter().zip(points) {
+        for c in 0..d.ports {
+            let (a, b) = (next[d.at + c], trial[d.at + c]);
+            // Undo the part of the conductance that Y holds.
+            let own = (p.g[c * 3] + T::all(SPLIT)).abs();
+            let other = p.g[if d.ports == 2 { 2 - c } else { 1 }].abs();
+            done &= small(a, b) | ((a - b).abs() * (own + other)).within(T::all(NO_CURRENT));
+        }
+        if done == 0 {
+            break;
+        }
+    }
+    done
+}
+
+/// Follow each linearization from `trial` to `next`, so that currents and
+/// charges balance exactly, and collect the currents into the nodes.
+#[inline(always)]
+fn extend<T: Num>(
+    devices: &[Placed],
+    points: &mut [Response<T>],
+    next: &[T],
+    trial: &[T],
+    nodes: &mut [T],
+) {
+    for (d, p) in devices.iter().zip(points) {
+        for r in 0..d.ports {
+            for c in 0..d.ports {
+                let dv = next[d.at + c] - trial[d.at + c];
+                p.i[r] += p.g[r * 2 + c] * dv;
+                p.q[r] += p.c[r * 2 + c] * dv;
+            }
+            let [a, b] = d.ends[r];
+            nodes[a] -= p.i[r];
+            nodes[b] += p.i[r];
+        }
     }
 }
 
@@ -389,7 +528,7 @@ impl Engine {
             trial: vec![0.; np],
             next: vec![0.; np],
             reached: vec![0.; np],
-            points: vec![Point::default(); devices.len() + cores.len()],
+            points: vec![Response::default(); devices.len() + cores.len()],
             jacobian: vec![],
             scratch: vec![],
             sparse: Sparse::default(),
@@ -404,7 +543,7 @@ impl Engine {
             devices: vec![],
             first_core,
             cores,
-            junctions: Junctions::new(devices.iter().map(|&(_, d)| d)),
+            junctions: Junctions::new(devices.iter().map(|&(_, d)| d), 1),
             sources,
             probes,
         };
@@ -812,30 +951,21 @@ impl Engine {
     fn evaluate(&mut self) {
         let (junctions, windings) = self.trial.split_at(self.first_core);
         self.junctions.eval(junctions);
-        let Junctions { e, depletion, .. } = &self.junctions;
         let (rate, share) = (self.share * self.rate, self.share);
         let count = self.devices.len() - self.cores.len();
-        for (d, point) in self.devices[..count].iter().zip(&mut self.points) {
-            let at = d.at;
-            let Response { mut i, mut g, q, c } = if d.ports == 1 {
-                d.law.diode(e[at], depletion[at])
-            } else {
-                let depletion = [depletion[at], depletion[at + 1]];
-                d.law.bjt(self.trial[at + 1], [e[at], e[at + 1]], depletion)
-            };
-            for (g, c) in g.iter_mut().zip(c) {
-                *g += rate * c;
-            }
-            for p in 0..d.ports {
-                i[p] += (GMIN - SPLIT) * self.trial[at + p] + rate * q[p] - share * self.h[at + p];
-                g[p * 3] += GMIN - SPLIT;
-            }
-            *point = Point { i, g, q, c };
-        }
-        let points = &mut self.points[count..];
+        let (points, wound) = self.points.split_at_mut(count);
+        let devices = &self.devices[..count];
+        linearize(
+            devices,
+            &self.junctions,
+            &self.trial,
+            &self.h,
+            rate,
+            share,
+            points,
+        );
         let histories = &self.h[self.first_core..];
-        for (((core, v), h), point) in self.cores.iter().zip(windings).zip(histories).zip(points) {
-            // The charge fields hold the flux.
+        for (((core, v), h), point) in self.cores.iter().zip(windings).zip(histories).zip(wound) {
             let per_volt = 0.5 * self.dt;
             let flux = h + v * per_volt;
             let [i, g] = if self.rate == 0. {
@@ -844,12 +974,7 @@ impl Engine {
                 let [i, g] = core.respond(flux);
                 [i, g * per_volt]
             };
-            *point = Point {
-                i: [i - SPLIT * v, 0.],
-                g: [g - SPLIT, 0., 0., 0.],
-                q: [flux, 0.],
-                c: [per_volt, 0., 0., 0.],
-            };
+            *point = winding(*v, flux, per_volt, i, g);
         }
     }
 
@@ -868,64 +993,27 @@ impl Engine {
             let rhs = &mut self.volts;
             rhs[..k].copy_from_slice(&self.aim[..k]);
             let j = &mut self.jacobian[..];
-            for (d, p) in self.devices.iter().zip(&self.points) {
-                let n = d.ports;
-                for r in 0..n {
-                    let [a, b] = d.ends[r];
-                    let mut i = p.i[r];
-                    for c in 0..n {
-                        let g = p.g[r * 2 + c];
-                        i -= g * self.trial[d.at + c];
-                        let [ae, bf, af, be] = d.slots[r * 2 + c].map(usize::from);
-                        j[ae] += g;
-                        j[bf] += g;
-                        j[af] -= g;
-                        j[be] -= g;
-                    }
-                    rhs[a] -= i;
-                    rhs[b] += i;
-                }
-            }
+            assemble(&self.devices, &self.points, &self.trial, j, rhs);
             rhs[k..].copy_from_slice(&self.aim[k..]);
             if !self.sparse.solve(j, rhs, self.fused) || !rhs.iter().all(|v| v.is_finite()) {
                 return false;
             }
-            for d in &self.devices {
-                for p in 0..d.ports {
-                    let [a, b] = d.ends[p];
-                    self.next[d.at + p] = self.volts[a] - self.volts[b];
-                }
-            }
-            let mut done = !self.junctions.limit(&mut self.next, &self.trial);
-            let steps = self.next.iter().zip(&self.trial);
-            if done
-                && steps
-                    .clone()
-                    .any(|(a, b)| (a - b).abs() > self.tolerance * (1. + a.abs()))
-            {
-                done = self.carries_nothing();
-            }
+            across_ports(&self.devices, &self.volts, &mut self.next);
+            let moved = self.junctions.limit(&mut self.next, &self.trial);
+            let done = moved == 0
+                && at_rest(
+                    &self.devices,
+                    &self.points,
+                    &self.next,
+                    &self.trial,
+                    self.tolerance,
+                ) == 1;
             if done {
                 return true;
             }
             self.trial.copy_from_slice(&self.next);
         }
         false
-    }
-
-    /// Whether the ports still moving carry too little current to matter. Parts
-    /// of a circuit behind junctions that are off have no definite voltage.
-    fn carries_nothing(&self) -> bool {
-        self.devices.iter().zip(&self.points).all(|(d, p)| {
-            (0..d.ports).all(|c| {
-                let (a, b) = (self.next[d.at + c], self.trial[d.at + c]);
-                // Undo the part of the conductance that Y holds.
-                let own = (p.g[c * 3] + SPLIT).abs();
-                let other = if d.ports == 2 { p.g[2 - c].abs() } else { 0. };
-                let step = (a - b).abs();
-                step <= self.tolerance * (1. + a.abs()) || step * (own + other) <= NO_CURRENT
-            })
-        })
     }
 
     /// Fallback: approach the target gradually from the last solution, then
@@ -1033,19 +1121,14 @@ impl Engine {
         let first = self.x.len() - k;
         self.settled.copy_from_slice(&self.volts);
         self.volts.fill(0.);
-        for (d, p) in self.devices.iter().zip(&mut self.points) {
-            let n = d.ports;
-            for r in 0..n {
-                for c in 0..n {
-                    let dv = self.next[d.at + c] - self.trial[d.at + c];
-                    p.i[r] += p.g[r * 2 + c] * dv;
-                    p.q[r] += p.c[r * 2 + c] * dv;
-                }
-                let [a, b] = d.ends[r];
-                self.volts[a] -= p.i[r];
-                self.volts[b] += p.i[r];
-            }
-        }
+        let (next, trial) = (&self.next, &self.trial);
+        extend(
+            &self.devices,
+            &mut self.points,
+            next,
+            trial,
+            &mut self.volts,
+        );
         self.x[first..].copy_from_slice(&self.volts[..k]);
     }
 
@@ -1093,6 +1176,15 @@ impl Engine {
 
     #[inline(always)]
     fn step(&mut self, input: &[f64], output: &mut [f64]) -> Status {
+        self.begin(input);
+        let ringing = self.ringing();
+        let ok = self.solve(ringing);
+        self.end(ok, output)
+    }
+
+    /// Take the inputs of a sample.
+    #[inline(always)]
+    fn begin(&mut self, input: &[f64]) {
         if self.dirty {
             // Every pot keeps a finite resistance, so failure means keeping
             // the last working matrices.
@@ -1106,20 +1198,35 @@ impl Engine {
             let x = input.get(k).copied().filter(|v| v.is_finite());
             self.x[ns + 1 + k] = x.unwrap_or(0.);
         }
-        let ok = if self.ringing() {
+    }
+
+    /// Find the solution at the new sample.
+    #[inline(always)]
+    fn solve(&mut self, ringing: bool) -> bool {
+        if ringing {
             self.stats.damped += 1;
-            self.halves()
-        } else {
-            self.rest = self.rest.saturating_sub(1);
-            // Start where the parabola through the last three samples points.
-            let [b, c, ..] = &self.before;
-            for (((t, v), b), c) in self.trial.iter_mut().zip(&self.v).zip(b).zip(c) {
-                *t = 3. * (v - b) + c;
-            }
-            self.junctions.limit(&mut self.trial, &self.v);
-            // Shorter steps are easier when a whole one has no solution in reach.
-            self.advance() || self.halves()
-        };
+            return self.halves();
+        }
+        self.predict();
+        // Shorter steps are easier when a whole one has no solution in reach.
+        self.advance() || self.halves()
+    }
+
+    /// Start where the parabola through the last three samples points.
+    #[inline(always)]
+    fn predict(&mut self) {
+        self.rest = self.rest.saturating_sub(1);
+        let [b, c, ..] = &self.before;
+        for (((t, v), b), c) in self.trial.iter_mut().zip(&self.v).zip(b).zip(c) {
+            *t = 3. * (v - b) + c;
+        }
+        self.junctions.limit(&mut self.trial, &self.v);
+    }
+
+    /// Keep the sample if it was solved, and fill the outputs.
+    #[inline(always)]
+    fn end(&mut self, ok: bool, output: &mut [f64]) -> Status {
+        let (ns, nu) = (self.s.len(), self.sources.len());
         self.u.copy_from_slice(&self.x[ns..ns + nu]);
         if ok {
             self.before.rotate_right(1);
@@ -1187,9 +1294,13 @@ impl Engine {
     /// and update the histories. Changes nothing on failure.
     #[inline(always)]
     fn advance(&mut self) -> bool {
-        let ns = self.s.len();
-        self.x[..ns].copy_from_slice(&self.s);
-        self.targets();
+        self.load();
+        self.finish()
+    }
+
+    /// Solve from the junction voltages in `trial` and keep the result.
+    #[inline(always)]
+    fn finish(&mut self) -> bool {
         if !self.newton() {
             self.stats.continued += 1;
             if !self.walk() {
@@ -1197,6 +1308,22 @@ impl Engine {
             }
         }
         self.accept();
+        self.record();
+        true
+    }
+
+    /// Bring the histories into the equations.
+    #[inline(always)]
+    fn load(&mut self) {
+        let ns = self.s.len();
+        self.x[..ns].copy_from_slice(&self.s);
+        self.targets();
+    }
+
+    /// Update the histories from the accepted charges and `x`.
+    #[inline(always)]
+    fn record(&mut self) {
+        let ns = self.s.len();
         let junctions = self.devices.len() - self.cores.len();
         for (n, (d, p)) in self.devices.iter().zip(&self.points).enumerate() {
             let rate = if n < junctions { self.rate } else { 1. };
@@ -1219,6 +1346,5 @@ impl Engine {
                 (now, 2. * now - self.s[k])
             };
         }
-        true
     }
 }
