@@ -13,6 +13,18 @@ injection, op-amps with saturation, JFETs, tubes, and coupling between
 windings. A 1:1 transformer works with its secondary seen from the primary, as
 in `models/transformer.net`.
 
+## Use
+
+The crate is not on crates.io yet. Add it from GitHub, and let `Cargo.lock`
+pin the commit:
+
+```toml
+[dependencies]
+solder-dsp = { git = "https://github.com/philhurtu99/solder-dsp", branch = "main" }
+```
+
+`cargo update --package solder-dsp` moves to the latest commit.
+
 ```rust
 let net = Netlist::parse(include_str!("../models/overdrive.net"))?;
 let mut fx = Processor::new(&net, 48_000., 4)?; // 4x oversampling
@@ -58,6 +70,18 @@ tests do not need ngspice.
   spikes, has none. A longer run found 5 in 1.8 million samples, all in the
   op-amp without oversampling.
 - Sources tied straight to each other through junctions get 1 mΩ in series.
+- A `.model` line with a parameter the engine does not use is rejected, so
+  vendor models need trimming to the parameters listed in `src/netlist.rs`.
+
+## Roadmap
+
+- Measurements: small-signal frequency response, DC transfer curves, harmonic
+  distortion against level and frequency, and comparison of a circuit with a
+  simplified model of it.
+- Windings with real turns ratios coupled on one core, and subcircuits.
+- Gain-control elements for compressors: JFETs, a VCA cell and an optical cell.
+- Vendor `.model` lines accepted as they are, with unused parameters reported.
+- Series resistances, op-amps with saturation and tubes.
 
 ## Provenance
 
